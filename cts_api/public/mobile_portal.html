@@ -1,0 +1,426 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
+    <title>Cel-Tech-Serv Pty Ltd | CTS Mobile mTLS Portal</title>
+    <style>
+        :root {
+            --bg: #0f172a; --card: #1e293b; --border: #334155;
+            --gold: #d4af37; --blue: #3f5bca; --green: #007b5f; --danger: #dc2626;
+            --text: #f8fafc; --muted: #94a3b8;
+        }
+        * { box-sizing: border-box; }
+        body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); }
+        header {
+            display: flex; justify-content: space-between; align-items: center;
+            padding: 12px 16px; background: #090e1a; border-bottom: 2px solid var(--gold);
+            position: sticky; top: 0; z-index: 20;
+        }
+        .brand { font-weight: 700; font-size: 15px; color: var(--gold); }
+        .ttl-badge { font-family: monospace; font-size: 12px; padding: 4px 8px; border-radius: 4px; background: var(--card); border: 1px solid var(--border); }
+        main { padding: 16px; max-width: 960px; margin: 0 auto; }
+        .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 16px; margin-bottom: 16px; }
+        input, select, textarea {
+            width: 100%; padding: 11px; margin: 6px 0 12px; border-radius: 6px;
+            border: 1px solid var(--border); background: #0f172a; color: var(--text); font-size: 15px;
+        }
+        button {
+            padding: 10px 16px; border: none; border-radius: 6px; font-weight: 600;
+            cursor: pointer; color: #fff; background: var(--green); font-size: 14px;
+        }
+        button.secondary { background: var(--blue); }
+        button.danger { background: var(--danger); }
+        .app-bar, .tab-bar { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 10px; margin-bottom: 12px; }
+        .tab-btn { background: #0f172a; border: 1px solid var(--border); white-space: nowrap; }
+        .tab-btn.active { border-color: var(--gold); color: var(--gold); }
+        .table-wrap { overflow-x: auto; }
+        table { width: 100%; border-collapse: collapse; font-size: 13px; }
+        th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); }
+        th { color: var(--gold); font-size: 12px; text-transform: uppercase; }
+        .modal-backdrop {
+            position: fixed; inset: 0; background: rgba(0,0,0,0.75);
+            display: none; align-items: center; justify-content: center; padding: 16px; z-index: 50;
+        }
+        .modal-box { background: var(--card); border: 1px solid var(--gold); border-radius: 10px; padding: 20px; width: 100%; max-width: 460px; max-height: 90vh; overflow-y: auto; }
+        .msg-err { color: #f87171; font-size: 13px; margin-top: 8px; }
+        footer { text-align: center; font-size: 11px; color: var(--muted); padding: 20px 10px; }
+    </style>
+</head>
+<body>
+<header>
+    <div class="brand">Cel-Tech-Serv ZTE &bull; Limited mTLS Portal</div>
+    <div id="sessionControls" style="display:none; align-items:center; gap:8px;">
+        <span id="ttlBadge" class="ttl-badge">TTL --:--</span>
+        <button class="danger" id="logoutBtn" style="padding:6px 10px;font-size:12px;">Logout</button>
+    </div>
+</header>
+
+<main id="appRoot"></main>
+
+<div id="modalBackdrop" class="modal-backdrop">
+    <div class="modal-box">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
+            <strong id="modalTitle" style="color:var(--gold);"></strong>
+            <button class="danger" id="modalCloseBtn" style="padding:4px 10px;">X</button>
+        </div>
+        <div id="modalBody"></div>
+    </div>
+</div>
+
+<footer>CTS Zero Trust Engine Software Master SDUI &copy; 2026 Cel-Tech-Serv Pty Ltd (AGPL-3.0-or-later)</footer>
+
+<script>
+(() => {
+    "use strict";
+    // ZERO PERSISTENT STORAGE: Token lives exclusively inside this private closure
+    let bearerToken = null;
+    let remainingTtl = 0;
+    let ttlTimer = null;
+    let dashboardData = null;
+    let activeAppIndex = 0;
+
+    const root = document.getElementById("appRoot");
+    const sessionControls = document.getElementById("sessionControls");
+    const ttlBadge = document.getElementById("ttlBadge");
+    const modalBackdrop = document.getElementById("modalBackdrop");
+    const modalTitle = document.getElementById("modalTitle");
+    const modalBody = document.getElementById("modalBody");
+
+    function el(tag, attrs = {}, text = "") {
+        const node = document.createElement(tag);
+        for (const [k, v] of Object.entries(attrs)) {
+            if (k === "className") node.className = v;
+            else if (k === "onclick") node.addEventListener("click", v);
+            else node.setAttribute(k, v);
+        }
+        if (text) node.textContent = text;
+        return node;
+    }
+
+    function wipeSessionAndLock(reason = "") {
+        bearerToken = null;
+        remainingTtl = 0;
+        dashboardData = null;
+        if (ttlTimer) { clearInterval(ttlTimer); ttlTimer = null; }
+        sessionControls.style.display = "none";
+        modalBackdrop.style.display = "none";
+        renderLogin(reason);
+    }
+
+    function startTtlTicker() {
+        if (ttlTimer) clearInterval(ttlTimer);
+        ttlTimer = setInterval(() => {
+            if (!bearerToken) return;
+            remainingTtl = Math.max(0, remainingTtl - 1);
+            const m = String(Math.floor(remainingTtl / 60)).padStart(2, "0");
+            const s = String(remainingTtl % 60).padStart(2, "0");
+            ttlBadge.textContent = `TTL ${m}:${s}`;
+            if (remainingTtl === 0) wipeSessionAndLock("Session auto-logged out due to inactivity TTL.");
+        }, 1000);
+    }
+
+    async function apiFetch(path, method = "GET", bodyObj = null, silent = false) {
+        const headers = { "Content-Type": "application/json" };
+        if (bearerToken) headers["Authorization"] = `Bearer ${bearerToken}`;
+        if (silent) headers["X-CTS-Silent-Poll"] = "true";
+
+        const opts = { method, headers, cache: "no-store" };
+        if (bodyObj !== null) opts.body = JSON.stringify(bodyObj);
+
+        const res = await fetch(path, opts);
+        const hdrTtl = res.headers.get("X-CTS-TTL-Remaining");
+        if (hdrTtl !== null) remainingTtl = parseInt(hdrTtl, 10) || remainingTtl;
+
+        let json = {};
+        try { json = await res.json(); } catch (_) {}
+
+        if (res.status === 401 || json.code === "AUTO_LOGOUT_TTL_EXPIRED") {
+            wipeSessionAndLock(json.error || "Session expired.");
+            throw new Error("AUTH_EXPIRED");
+        }
+        if (res.status === 429 && json.code === "ANTISCRAPE_QUARANTINE_TRIPPED") {
+            wipeSessionAndLock(json.error || "Anti-scraping circuit breaker tripped.");
+            throw new Error("QUARANTINED");
+        }
+        return { ok: res.ok, status: res.status, data: json };
+    }
+
+    function renderLogin(notice = "") {
+        root.replaceChildren();
+        const card = el("div", { className: "card", style: "max-width:400px;margin:32px auto;" });
+        card.appendChild(el("h2", { style: "margin-top:0;color:var(--gold);" }, "mTLS Operator Login"));
+        card.appendChild(el("p", { style: "color:var(--muted);font-size:13px;" },
+            "Hardware mTLS verified. Authenticate to unlock your RAM-only session."));
+
+        const uIn = el("input", { type: "text", placeholder: "Username", autocomplete: "username" });
+        const pIn = el("input", { type: "password", placeholder: "Password", autocomplete: "current-password" });
+        const err = el("div", { className: "msg-err" }, notice);
+        const btn = el("button", {
+            style: "width:100%;",
+            onclick: async () => {
+                err.textContent = "";
+                btn.disabled = true;
+                try {
+                    const r = await fetch("/api/v1/auth/login", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ username: uIn.value.trim(), password: pIn.value })
+                    });
+                    pIn.value = "";
+                    const d = await r.json();
+                    if (!r.ok) {
+                        err.textContent = d.error || "Authentication rejected.";
+                        btn.disabled = false;
+                        return;
+                    }
+                    bearerToken = d.token;
+                    remainingTtl = d.idle_ttl_seconds || 300;
+                    sessionControls.style.display = "flex";
+                    startTtlTicker();
+                    if (d.must_change_password) {
+                        renderForcedPasswordRotation(d.user);
+                    } else {
+                        await loadDashboard();
+                    }
+                } catch (_) {
+                    err.textContent = "mTLS gateway unreachable.";
+                    btn.disabled = false;
+                }
+            }
+        }, "Unlock Workspace");
+
+        card.append(uIn, pIn, btn, err);
+        root.appendChild(card);
+    }
+
+    function renderForcedPasswordRotation(username) {
+        root.replaceChildren();
+        const card = el("div", { className: "card", style: "max-width:400px;margin:32px auto;" });
+        card.appendChild(el("h3", { style: "margin-top:0;color:var(--gold);" }, "Mandatory Password Rotation"));
+        const p1 = el("input", { type: "password", placeholder: "New Password (min 8 chars)" });
+        const err = el("div", { className: "msg-err" });
+        const btn = el("button", {
+            onclick: async () => {
+                const r = await apiFetch(`/api/v1/users/${encodeURIComponent(username)}/password`, "PUT", { new_password: p1.value });
+                p1.value = "";
+                if (r.ok) await loadDashboard();
+                else err.textContent = r.data.error || "Password update failed.";
+            }
+        }, "Update Password");
+        card.append(p1, btn, err);
+        root.appendChild(card);
+    }
+
+    async function loadDashboard() {
+        const r = await apiFetch("/api/v1/sdui/dashboard");
+        if (!r.ok) return;
+        dashboardData = r.data;
+        activeAppIndex = 0;
+        renderWorkspace();
+    }
+
+    function renderWorkspace() {
+        root.replaceChildren();
+        const apps = (dashboardData && Array.isArray(dashboardData.apps)) ? dashboardData.apps : [];
+        if (apps.length === 0) {
+            root.appendChild(el("div", { className: "card" }, "No mobile-authorised SDUI apps assigned to your role."));
+            return;
+        }
+
+        const appBar = el("div", { className: "app-bar" });
+        apps.forEach((app, idx) => {
+            appBar.appendChild(el("button", {
+                className: "tab-btn" + (idx === activeAppIndex ? " active" : ""),
+                onclick: () => { activeAppIndex = idx; renderWorkspace(); }
+            }, app.title || app.app_id));
+        });
+        root.appendChild(appBar);
+
+        const activeApp = apps[activeAppIndex];
+        if (activeApp && activeApp.layout) {
+            root.appendChild(renderComponent(activeApp.layout));
+        }
+    }
+
+    function renderComponent(node) {
+        if (!node || typeof node !== "object") return el("div");
+        const props = node.properties || {};
+
+        switch (node.type) {
+            case "TabControl": {
+                const wrap = el("div");
+                const tabs = Array.isArray(node.children) ? node.children : [];
+                let sel = 0;
+                const bar = el("div", { className: "tab-bar" });
+                const pane = el("div");
+                const draw = () => {
+                    bar.replaceChildren();
+                    pane.replaceChildren();
+                    tabs.forEach((t, i) => {
+                        bar.appendChild(el("button", {
+                            className: "tab-btn" + (i === sel ? " active" : ""),
+                            onclick: () => { sel = i; draw(); }
+                        }, (t.properties && t.properties.title) || `Tab ${i + 1}`));
+                    });
+                    if (tabs[sel]) pane.appendChild(renderComponent(tabs[sel]));
+                };
+                draw();
+                wrap.append(bar, pane);
+                return wrap;
+            }
+            case "TabPanel":
+            case "StackPanel":
+            case "GridPanel": {
+                const box = el("div");
+                const kids = Array.isArray(node.children) ? node.children : (node.children ? [node.children] : []);
+                kids.forEach(ch => box.appendChild(renderComponent(ch)));
+                return box;
+            }
+            case "Card": {
+                const c = el("div", { className: "card" });
+                if (props.title) c.appendChild(el("h3", { style: "margin-top:0;color:var(--gold);" }, props.title));
+                (node.children || []).forEach(ch => c.appendChild(renderComponent(ch)));
+                return c;
+            }
+            case "AlertBanner": {
+                const c = el("div", { className: "card", style: "border-left:4px solid var(--gold);" });
+                c.appendChild(el("strong", {}, props.title || "Notice"));
+                c.appendChild(el("p", { style: "margin:6px 0 0;font-size:13px;color:var(--muted);" }, props.message || ""));
+                return c;
+            }
+            case "TextBlock":
+                return el("p", {}, props.text || "");
+
+            case "ModalButton":
+                return el("button", {
+                    style: "margin-bottom:12px;",
+                    onclick: () => {
+                        modalTitle.textContent = props.modal_title || props.text || "Action";
+                        modalBody.replaceChildren(renderComponent(props.form));
+                        modalBackdrop.style.display = "flex";
+                    }
+                }, props.text || "Open");
+
+            case "ActionForm": {
+                const formBox = el("div", { className: "card" });
+                if (props.title) formBox.appendChild(el("h4", { style: "margin-top:0;" }, props.title));
+                const inputs = {};
+                (props.fields || []).forEach(f => {
+                    formBox.appendChild(el("label", { style: "font-size:12px;color:var(--muted);" }, f.label || f.name));
+                    if (f.type === "select" && Array.isArray(f.options)) {
+                        const s = el("select");
+                        f.options.forEach(o => s.appendChild(el("option", { value: o.value }, o.label)));
+                        inputs[f.name] = s;
+                        formBox.appendChild(s);
+                    } else {
+                        const inp = el("input", {
+                            type: f.type === "currency" || f.type === "number" ? "number" : (f.type || "text"),
+                            placeholder: f.placeholder || ""
+                        });
+                        inputs[f.name] = inp;
+                        formBox.appendChild(inp);
+                    }
+                });
+                const status = el("div", { className: "msg-err" });
+                formBox.appendChild(el("button", {
+                    onclick: async () => {
+                        const payload = {};
+                        for (const [k, ctrl] of Object.entries(inputs)) payload[k] = ctrl.value;
+                        const r = await apiFetch(props.target, props.method || "POST", payload);
+                        if (r.ok) {
+                            modalBackdrop.style.display = "none";
+                            await loadDashboard();
+                        } else {
+                            status.textContent = r.data.error || "Request failed.";
+                        }
+                    }
+                }, props.submit_text || "Submit"));
+                formBox.appendChild(status);
+                return formBox;
+            }
+            case "DataGrid": {
+                const card = el("div", { className: "card table-wrap" });
+                const tbl = el("table");
+                const thead = el("thead");
+                const htr = el("tr");
+                const cols = props.columns || [];
+                const rowActions = props.row_actions || [];
+                cols.forEach(c => htr.appendChild(el("th", {}, typeof c === "string" ? c : c.header)));
+                if (rowActions.length > 0) htr.appendChild(el("th", {}, "Actions"));
+                thead.appendChild(htr);
+                const tbody = el("tbody");
+                tbl.append(thead, tbody);
+                card.appendChild(tbl);
+
+                apiFetch(props.action, "GET", null, props.behaviour === "api_call_silent").then(r => {
+                    const rows = Array.isArray(r.data) ? r.data : (r.data.rows || []);
+                    rows.forEach(row => {
+                        const tr = el("tr");
+                        cols.forEach(c => {
+                            const key = typeof c === "string" ? c.toLowerCase().replace(/ /g, "_") : c.key;
+                            const val = row[key] !== undefined && row[key] !== null ? String(row[key]) : "";
+                            tr.appendChild(el("td", {}, val));
+                        });
+                        if (rowActions.length > 0) {
+                            const tdAct = el("td");
+                            rowActions.forEach(act => {
+                                tdAct.appendChild(el("button", {
+                                    className: act.styleClass === "danger" ? "danger" : "secondary",
+                                    style: "padding:5px 8px;font-size:11px;margin-right:4px;",
+                                    onclick: async () => {
+                                        const rk = props.row_key || "id";
+                                        const url = act.action.replace(`{${rk}}`, encodeURIComponent(row[rk] || ""));
+                                        if (act.requires_confirm && !window.confirm(`${act.label}?`)) return;
+                                        await apiFetch(url, act.method || "POST", {});
+                                        await loadDashboard();
+                                    }
+                                }, act.label));
+                            });
+                            tr.appendChild(tdAct);
+                        }
+                        tbody.appendChild(tr);
+                    });
+                }).catch(() => {});
+                return card;
+            }
+            case "TimelineFeed": {
+                const card = el("div", { className: "card" });
+                apiFetch(props.action, "GET", null, true).then(r => {
+                    const items = Array.isArray(r.data) ? r.data : [];
+                    items.slice(0, props.max_items || 50).forEach(it => {
+                        card.appendChild(el("div", { style: "padding:8px 0;border-bottom:1px solid var(--border);font-size:13px;" },
+                            JSON.stringify(it)));
+                    });
+                }).catch(() => {});
+                return card;
+            }
+            case "MediaStreamTile": {
+                const card = el("div", { className: "card" });
+                card.appendChild(el("strong", {}, props.title || "Stream"));
+                const img = el("img", { style: "width:100%;border-radius:6px;margin-top:8px;" });
+                apiFetch(props.snapshot_endpoint || props.stream_endpoint).then(r => {
+                    if (r.data && r.data.image_b64) img.src = `data:image/jpeg;base64,${r.data.image_b64}`;
+                }).catch(() => {});
+                card.appendChild(img);
+                return card;
+            }
+            default:
+                return el("div");
+        }
+    }
+
+    document.getElementById("logoutBtn").addEventListener("click", async () => {
+        try { await apiFetch("/api/v1/auth/logout", "POST", {}); } catch (_) {}
+        wipeSessionAndLock("Logged out cleanly.");
+    });
+    document.getElementById("modalCloseBtn").addEventListener("click", () => {
+        modalBackdrop.style.display = "none";
+    });
+    window.addEventListener("pagehide", () => { bearerToken = null; });
+
+    renderLogin();
+})();
+</script>
+</body>
+</html>

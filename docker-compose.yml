@@ -1,46 +1,122 @@
+# ==============================================================================
+# CTS Zero Trust Engine (ZTE) - Core API Engine & Socket-Isolated VPN Stack
+# Copyright (C) 2026 Cel-Tech-Serv Pty Ltd (https://celtechserv.com)
+#
+# License: GNU Affero General Public License v3.0 or later (AGPL-3.0-or-later)
+# Attribution to Cel-Tech-Serv Pty Ltd must be preserved in all redistributions
+# and derivative works in accordance with AGPLv3 Section 7.
+# ==============================================================================
+
 services:
+  # ----------------------------------------------------------------------------
+  # EDGE & INTERNAL mTLS GATEWAY: CTS ZERO TRUST ENGINE API
+  # All runtime parameters are injected strictly from .env (fail-closed).
+  # ----------------------------------------------------------------------------
   cts-api:
-    build: ./cts_api
+    build:
+      context: .
+      dockerfile: cts_api/Dockerfile
     container_name: cts_api_core
     restart: unless-stopped
     ports:
-      # Claims the legacy VMS 8088 port for local Caddy proxying
-      - "127.0.0.1:${API_PORT}:8088"
+      # Exposes ONLY the plain-HTTP OOBE bootstrap plane to the host/Caddy proxy.
+      # MTLS_PORT remains unexposed on the host and reachable strictly via WireGuard.
+      - "${API_PORT:?Missing API_PORT}:${BOOTSTRAP_PORT:?Missing BOOTSTRAP_PORT}"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     environment:
-      - TZ=Australia/Adelaide
-      - POSTGRES_HOST=cts-db
-      - POSTGRES_USER=${POSTGRES_USER}
-      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
-      - POSTGRES_DB=${POSTGRES_DB}
-      - VPN_EXTERNAL_IP=${VPN_EXTERNAL_IP}
-      - VPN_SERVER_PUBKEY=${VPN_SERVER_PUBKEY}
-      - VPN_TRUSTED_SUBNET_PREFIX=${VPN_TRUSTED_SUBNET_PREFIX}
-      - VPN_JAIL_SUBNET_PREFIX=${VPN_JAIL_SUBNET_PREFIX}
-      - API_DOMAIN=${API_DOMAIN}
-      - CORS_ORIGIN=${CORS_ORIGIN}
-      - SMTP_HOST=${SMTP_HOST}
-      - SMTP_PORT=${SMTP_PORT}
-      - SMTP_USER=${SMTP_USER}
-      - SMTP_PASSWORD=${SMTP_PASSWORD}
+      - DEBUG=${DEBUG:?Missing DEBUG}
+      - TZ=${TZ:?Missing TZ}
+      - API_INTERNAL_IP=${API_INTERNAL_IP:?Missing API_INTERNAL_IP}
+      - BOOTSTRAP_PORT=${BOOTSTRAP_PORT:?Missing BOOTSTRAP_PORT}
+      - MTLS_PORT=${MTLS_PORT:?Missing MTLS_PORT}
+      - CONFIG_DIR=${CONFIG_DIR:?Missing CONFIG_DIR}
+      - AVATARS_DIR=${AVATARS_DIR:?Missing AVATARS_DIR}
+      - PKI_DIR=${PKI_DIR:?Missing PKI_DIR}
+      - PKI_COUNTRY=${PKI_COUNTRY:?Missing PKI_COUNTRY}
+      - PKI_STATE=${PKI_STATE:?Missing PKI_STATE}
+      - PKI_CA_VALIDITY_DAYS=${PKI_CA_VALIDITY_DAYS:?Missing PKI_CA_VALIDITY_DAYS}
+      - PKI_SERVER_VALIDITY_DAYS=${PKI_SERVER_VALIDITY_DAYS:?Missing PKI_SERVER_VALIDITY_DAYS}
+      - PKI_CLIENT_VALIDITY_DAYS=${PKI_CLIENT_VALIDITY_DAYS:?Missing PKI_CLIENT_VALIDITY_DAYS}
+      - PKI_JAIL_VALIDITY_SECONDS=${PKI_JAIL_VALIDITY_SECONDS:?Missing PKI_JAIL_VALIDITY_SECONDS}
+      - SESSION_IDLE_TTL_SECONDS=${SESSION_IDLE_TTL_SECONDS:?Missing SESSION_IDLE_TTL_SECONDS}
+      - SESSION_MAX_TTL_SECONDS=${SESSION_MAX_TTL_SECONDS:?Missing SESSION_MAX_TTL_SECONDS}
+      - ANTISCRAPE_WINDOW_SECONDS=${ANTISCRAPE_WINDOW_SECONDS:?Missing ANTISCRAPE_WINDOW_SECONDS}
+      - MOBILE_MAX_REQ_PER_WINDOW=${MOBILE_MAX_REQ_PER_WINDOW:?Missing MOBILE_MAX_REQ_PER_WINDOW}
+      - MOBILE_MAX_BYTES_PER_WINDOW=${MOBILE_MAX_BYTES_PER_WINDOW:?Missing MOBILE_MAX_BYTES_PER_WINDOW}
+      - MOBILE_MAX_DISTINCT_PATHS_PER_WINDOW=${MOBILE_MAX_DISTINCT_PATHS_PER_WINDOW:?Missing MOBILE_MAX_DISTINCT_PATHS_PER_WINDOW}
+      - DESKTOP_MAX_REQ_PER_WINDOW=${DESKTOP_MAX_REQ_PER_WINDOW:?Missing DESKTOP_MAX_REQ_PER_WINDOW}
+      - DESKTOP_MAX_BYTES_PER_WINDOW=${DESKTOP_MAX_BYTES_PER_WINDOW:?Missing DESKTOP_MAX_BYTES_PER_WINDOW}
+      - DESKTOP_MAX_DISTINCT_PATHS_PER_WINDOW=${DESKTOP_MAX_DISTINCT_PATHS_PER_WINDOW:?Missing DESKTOP_MAX_DISTINCT_PATHS_PER_WINDOW}
+      - POSTGRES_HOST=${POSTGRES_HOST:?Missing POSTGRES_HOST}
+      - POSTGRES_PORT=${POSTGRES_PORT:?Missing POSTGRES_PORT}
+      - POSTGRES_USER=${POSTGRES_USER:?Missing POSTGRES_USER}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?Missing POSTGRES_PASSWORD}
+      - POSTGRES_DB=${POSTGRES_DB:?Missing POSTGRES_DB}
+      - VPN_EXTERNAL_IP=${VPN_EXTERNAL_IP:?Missing VPN_EXTERNAL_IP}
+      - VPN_PORT=${VPN_PORT:?Missing VPN_PORT}
+      - VPN_SERVER_PUBKEY=${VPN_SERVER_PUBKEY:?Missing VPN_SERVER_PUBKEY}
+      - VPN_GATEWAY_IP=${VPN_GATEWAY_IP:?Missing VPN_GATEWAY_IP}
+      - VPN_TRUSTED_SUBNET_PREFIX=${VPN_TRUSTED_SUBNET_PREFIX:?Missing VPN_TRUSTED_SUBNET_PREFIX}
+      - VPN_JAIL_SUBNET_PREFIX=${VPN_JAIL_SUBNET_PREFIX:?Missing VPN_JAIL_SUBNET_PREFIX}
+      - WG_GUARDIAN_SOCKET=${WG_GUARDIAN_SOCKET:?Missing WG_GUARDIAN_SOCKET}
+      - API_DOMAIN=${API_DOMAIN:?Missing API_DOMAIN}
+      - CORS_ORIGIN=${CORS_ORIGIN:?Missing CORS_ORIGIN}
+      - SMTP_HOST=${SMTP_HOST:?Missing SMTP_HOST}
+      - SMTP_PORT=${SMTP_PORT:?Missing SMTP_PORT}
+      - SMTP_USER=${SMTP_USER:?Missing SMTP_USER}
+      - SMTP_PASSWORD=${SMTP_PASSWORD:?Missing SMTP_PASSWORD}
+      - DB_BOOT_RETRIES=${DB_BOOT_RETRIES:?Missing DB_BOOT_RETRIES}
+      - DB_BOOT_RETRY_DELAY_SECONDS=${DB_BOOT_RETRY_DELAY_SECONDS:?Missing DB_BOOT_RETRY_DELAY_SECONDS}
+      - VPN_POOL_START_OCTET=${VPN_POOL_START_OCTET:?Missing VPN_POOL_START_OCTET}
+      - VPN_POOL_END_OCTET=${VPN_POOL_END_OCTET:?Missing VPN_POOL_END_OCTET}
+      - JAIL_HANDOVER_GRACE_SECONDS=${JAIL_HANDOVER_GRACE_SECONDS:?Missing JAIL_HANDOVER_GRACE_SECONDS}
+      - RESET_TOKEN_TTL_SECONDS=${RESET_TOKEN_TTL_SECONDS:?Missing RESET_TOKEN_TTL_SECONDS}
+      - ANTISCRAPE_LOCKOUT_SECONDS=${ANTISCRAPE_LOCKOUT_SECONDS:?Missing ANTISCRAPE_LOCKOUT_SECONDS}
+      - SMTP_TLS_VERIFY=${SMTP_TLS_VERIFY:?Missing SMTP_TLS_VERIFY}
+      - SMTP_CA_PATH=${SMTP_CA_PATH:?Missing SMTP_CA_PATH}
+      - SUPPORT_EMAIL=${SUPPORT_EMAIL:?Missing SUPPORT_EMAIL}
+      - MOBILE_ENROLL_TTL_SECONDS=${MOBILE_ENROLL_TTL_SECONDS:?Missing MOBILE_ENROLL_TTL_SECONDS}
+      - MOBILE_WEB_IDLE_TTL_SECONDS=${MOBILE_WEB_IDLE_TTL_SECONDS:?Missing MOBILE_WEB_IDLE_TTL_SECONDS}
+      - MOBILE_WEB_MAX_TTL_SECONDS=${MOBILE_WEB_MAX_TTL_SECONDS:?Missing MOBILE_WEB_MAX_TTL_SECONDS}
+      - MOBILE_WEB_MAX_REQ_PER_WINDOW=${MOBILE_WEB_MAX_REQ_PER_WINDOW:?Missing MOBILE_WEB_MAX_REQ_PER_WINDOW}
+      - MOBILE_WEB_MAX_BYTES_PER_WINDOW=${MOBILE_WEB_MAX_BYTES_PER_WINDOW:?Missing MOBILE_WEB_MAX_BYTES_PER_WINDOW}
+      - MOBILE_WEB_MAX_DISTINCT_PATHS_PER_WINDOW=${MOBILE_WEB_MAX_DISTINCT_PATHS_PER_WINDOW:?Missing MOBILE_WEB_MAX_DISTINCT_PATHS_PER_WINDOW}
+      - PKCS12_LEGACY_COMPAT=${PKCS12_LEGACY_COMPAT:?Missing PKCS12_LEGACY_COMPAT}
+      - PUBLIC_DIR=${PUBLIC_DIR:?Missing PUBLIC_DIR}
+      - APP_IPC_DIR=${APP_IPC_DIR:?Missing APP_IPC_DIR}
+      - APP_REGISTRY_SOCKET=${APP_REGISTRY_SOCKET:?Missing APP_REGISTRY_SOCKET}
+      - APP_HEALTH_INTERVAL_SECONDS=${APP_HEALTH_INTERVAL_SECONDS:?Missing APP_HEALTH_INTERVAL_SECONDS}
+      - APP_HEALTH_TIMEOUT_SECONDS=${APP_HEALTH_TIMEOUT_SECONDS:?Missing APP_HEALTH_TIMEOUT_SECONDS}
+      - APP_HEALTH_MAX_FAILURES=${APP_HEALTH_MAX_FAILURES:?Missing APP_HEALTH_MAX_FAILURES}
+      - API_DISCOVERY_ENABLED=${API_DISCOVERY_ENABLED:?Missing API_DISCOVERY_ENABLED}
     volumes:
       - /etc/localtime:/etc/localtime:ro
-      - ./config:/data/config
-      - ./vpn_config:/data/vpn_config
+      - ./config:${CONFIG_DIR}
+      - ./data/avatars:${AVATARS_DIR}
+      - ./data/pki:${PKI_DIR}
+      - ./data/app_ipc:${APP_IPC_DIR}
+      - ./downloads:${PUBLIC_DIR}/downloads:ro
+      - cts_vpn_ipc:${WG_IPC_DIR:?Missing WG_IPC_DIR}
     networks:
       cts_master_network:
-        ipv4_address: 172.22.0.10
+        ipv4_address: ${API_INTERNAL_IP}
     depends_on:
       cts-db:
         condition: service_healthy
+      cts-vpn:
+        condition: service_started
 
+  # ----------------------------------------------------------------------------
+  # DATA PLANE: POSTGRESQL 16 IDENTITY, WARRANT & AUDIT LEDGER
+  # ----------------------------------------------------------------------------
   cts-db:
     image: postgres:16-alpine
     container_name: cts_postgres_db
     restart: unless-stopped
     environment:
-      - TZ=Australia/Adelaide
+      - TZ=${TZ}
+      - PGPORT=${POSTGRES_PORT}
       - POSTGRES_USER=${POSTGRES_USER}
       - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
       - POSTGRES_DB=${POSTGRES_DB}
@@ -49,45 +125,55 @@ services:
       - cts_db_data:/var/lib/postgresql/data
       - ./db_init/init_schema.sql:/docker-entrypoint-initdb.d/init_schema.sql:ro
     ports:
-      # Claims the legacy VMS 5433 port
-      - "127.0.0.1:${DB_PORT}:5432"
+      - "${DB_PORT:?Missing DB_PORT}:${POSTGRES_PORT}"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      test:
+        - CMD-SHELL
+        - pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}" -p "$${POSTGRES_PORT}"
       interval: 5s
       timeout: 5s
       retries: 5
     networks:
       - cts_master_network
 
+  # ----------------------------------------------------------------------------
+  # TRUSTED CRYPTOGRAPHIC PERIMETER: WIREGUARD + AF_UNIX GUARDIAN DAEMON
+  # ----------------------------------------------------------------------------
   cts-vpn:
-    image: lscr.io/linuxserver/wireguard:latest
+    build: ./cts_vpn
     container_name: cts_wireguard_gateway
     restart: unless-stopped
     cap_add:
       - NET_ADMIN
       - SYS_MODULE
     environment:
-      - PUID=1000
-      - PGID=1000
-      - TZ=Australia/Adelaide
+      - DEBUG=${DEBUG}
+      - PUID=${VPN_PUID:?Missing VPN_PUID}
+      - PGID=${VPN_PGID:?Missing VPN_PGID}
+      - TZ=${TZ}
       - SERVERURL=${VPN_EXTERNAL_IP}
-      # Claims the native WireGuard Port
-      - SERVERPORT=51820
+      - SERVERPORT=${VPN_PORT}
       - PEERS=1
       - PEERDNS=auto
-      # Reclaims the master subnets
-      - INTERNAL_SUBNET=10.13.13.0
-      - ALLOWEDIPS=10.13.0.0/16, 172.16.0.0/12
+      - INTERNAL_SUBNET=${VPN_INTERNAL_SUBNET:?Missing VPN_INTERNAL_SUBNET}
+      - ALLOWEDIPS=${VPN_ALLOWED_IPS:?Missing VPN_ALLOWED_IPS}
+      - VPN_TRUSTED_SUBNET_PREFIX=${VPN_TRUSTED_SUBNET_PREFIX}
+      - VPN_JAIL_SUBNET_PREFIX=${VPN_JAIL_SUBNET_PREFIX}
+      - WG_CONF_DIR=${WG_CONF_DIR:?Missing WG_CONF_DIR}
+      - WG_IPC_DIR=${WG_IPC_DIR}
+      - WG_GUARDIAN_SOCKET=${WG_GUARDIAN_SOCKET}
     ports:
-      - "51820:51820/udp"
+      - "${VPN_PORT}:${VPN_PORT}/udp"
     volumes:
       - ./vpn_config:/config
-      - /lib/modules:/lib/modules
+      - /lib/modules:/lib/modules:ro
+      - cts_vpn_ipc:${WG_IPC_DIR}
     networks:
       - cts_master_network
 
 volumes:
   cts_db_data:
+  cts_vpn_ipc:
 
 networks:
   cts_master_network:
@@ -95,4 +181,4 @@ networks:
     driver: bridge
     ipam:
       config:
-        - subnet: 172.22.0.0/16
+        - subnet: ${DOCKER_SUBNET:?Missing DOCKER_SUBNET}

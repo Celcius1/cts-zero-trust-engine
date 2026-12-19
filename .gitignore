@@ -1,2 +1,31 @@
-apps/osl/
+# Live Environment & Cryptographic Material (DO NOT COMMIT)
 .env
+.env.*
+!.env.example
+/data/
+/vpn_config/
+*.pem
+*.key
+*.p12
+*.cai
+*.sock
+
+# Runtime-Generated Route State & Staged Installer Binaries
+/config/gateway_routes.json
+/downloads/
+
+# Independent App & Plugin Repositories (Keep directory placeholders only)
+/apps/*
+!/apps/.gitkeep
+/plugins/*
+!/plugins/.gitkeep
+
+# Local Build & Editor Artefacts
+/build/
+CMakeFiles/
+CMakeCache.txt
+*.o
+*.a
+*.so
+.vscode/
+.idea/

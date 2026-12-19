@@ -1,8 +1,368 @@
 {
-    "action_type": "native_identity_panel",
+    "app_id": "admin_identity",
+    "engine_protected": true,
+    "title": "Administration Control Panel",
     "icon": "ShieldPerson",
-    "id": "admin_identity",
-    "name": "Identity & Access Management",
     "requires_role": "Administrator",
-    "target": "http://172.22.0.10:8088/api/v1/users"
+    "mobile_web_allowed": true,
+    "vendor": "CTS Zero Trust Engine Software Master SDUI",
+    "copyright": "Cel-Tech-Serv Pty Ltd",
+    "license": "AGPL-3.0-or-later",
+    "layout": {
+        "type": "TabControl",
+        "mobile_web_allowed": true,
+        "children": [
+            {
+                "type": "TabPanel",
+                "mobile_web_allowed": true,
+                "properties": {
+                    "title": "Operator List",
+                    "icon": "People"
+                },
+                "children": [
+                    {
+                        "type": "ModalButton",
+                        "mobile_web_allowed": false,
+                        "properties": {
+                            "text": "+ Provision New Operator",
+                            "modal_title": "Provision Zero-Trust Operator (.cai)",
+                            "styleClass": "primary",
+                            "icon": "PersonAdd",
+                            "form": {
+                                "type": "ActionForm",
+                                "mobile_web_allowed": false,
+                                "properties": {
+                                    "id": "iam_provision_user_form",
+                                    "title": "Operator Identity Details",
+                                    "target": "/api/v1/users",
+                                    "method": "POST",
+                                    "submit_text": "Mint .cai & Dispatch Welcome Email",
+                                    "fields": [
+                                        {
+                                            "name": "username",
+                                            "label": "Username",
+                                            "type": "text",
+                                            "placeholder": "e.g. paul.fisher",
+                                            "required": true
+                                        },
+                                        {
+                                            "name": "full_name",
+                                            "label": "Full Name",
+                                            "type": "text",
+                                            "placeholder": "Operator Full Name",
+                                            "required": true
+                                        },
+                                        {
+                                            "name": "email_address",
+                                            "label": "Email Address",
+                                            "type": "email",
+                                            "placeholder": "operator@domain.com.au",
+                                            "required": true
+                                        },
+                                        {
+                                            "name": "role",
+                                            "label": "Zero-Trust Role",
+                                            "type": "select",
+                                            "required": true,
+                                            "options": [
+                                                { "value": "User", "label": "Standard User" },
+                                                { "value": "Operator", "label": "Technical Operator" },
+                                                { "value": "Auditor", "label": "Read-Only Auditor" },
+                                                { "value": "Administrator", "label": "System Administrator" }
+                                            ]
+                                        }
+                                    ]
+                                }
+                            }
+                        }
+                    },
+                    {
+                        "type": "DataGrid",
+                        "mobile_web_allowed": true,
+                        "properties": {
+                            "id": "iam_users_grid",
+                            "action": "/api/v1/users",
+                            "behaviour": "api_call_active",
+                            "row_key": "user_id",
+                            "searchable": true,
+                            "paginated": true,
+                            "columns": [
+                                { "key": "username", "header": "Username", "format": "mono", "width": "150px" },
+                                { "key": "full_name", "header": "Full Name", "format": "text", "width": "180px" },
+                                { "key": "role", "header": "Role", "format": "badge", "width": "130px" },
+                                { "key": "is_active", "header": "Active", "format": "boolean", "width": "90px" },
+                                { "key": "vpn_ip_address", "header": "Tunnel IP", "format": "mono", "width": "130px" },
+                                { "key": "last_login", "header": "Last Login", "format": "datetime", "width": "180px" },
+                                { "key": "scrape_lock_reason", "header": "Anti-Scrape Status", "format": "text", "width": "auto" }
+                            ],
+                            "row_actions": [
+                                {
+                                    "label": "Clear Scrape Lock",
+                                    "action": "/api/v1/users/{user_id}/unlock-scrape",
+                                    "method": "POST",
+                                    "styleClass": "secondary",
+                                    "requires_confirm": true,
+                                    "mobile_web_allowed": false
+                                },
+                                {
+                                    "label": "Delete",
+                                    "action": "/api/v1/users/{user_id}",
+                                    "method": "DELETE",
+                                    "styleClass": "danger",
+                                    "requires_confirm": true,
+                                    "mobile_web_allowed": false
+                                }
+                            ]
+                        }
+                    }
+                ]
+            },
+            {
+                "type": "TabPanel",
+                "mobile_web_allowed": true,
+                "properties": {
+                    "title": "Endpoints & Mobile QR",
+                    "icon": "Devices"
+                },
+                "children": [
+                    {
+                        "type": "ModalButton",
+                        "mobile_web_allowed": false,
+                        "properties": {
+                            "text": "+ Pair Mobile / Tablet Browser (2-QR)",
+                            "modal_title": "Two-QR Hardware Keychain Enrolment",
+                            "styleClass": "primary",
+                            "icon": "QrCode",
+                            "form": {
+                                "type": "StackPanel",
+                                "mobile_web_allowed": false,
+                                "properties": {
+                                    "orientation": "vertical",
+                                    "spacing": 16
+                                },
+                                "children": [
+                                    {
+                                        "type": "ActionForm",
+                                        "mobile_web_allowed": false,
+                                        "properties": {
+                                            "id": "iam_mobile_qr_form",
+                                            "title": "Generate Single-Use 5-Minute Pairing Session",
+                                            "target": "/api/v1/devices/mobile-web/enrol",
+                                            "method": "POST",
+                                            "submit_text": "Mint WireGuard + mTLS Pairing QRs",
+                                            "fields": [
+                                                {
+                                                    "name": "machine_name",
+                                                    "label": "Device Label",
+                                                    "type": "text",
+                                                    "placeholder": "e.g. Paul_iPhone_SE2",
+                                                    "required": true
+                                                },
+                                                {
+                                                    "name": "target_platform",
+                                                    "label": "Mobile OS Keychain Format",
+                                                    "type": "select",
+                                                    "required": true,
+                                                    "options": [
+                                                        { "value": "ios", "label": "iOS / iPadOS (.mobileconfig)" },
+                                                        { "value": "android", "label": "Android (.p12 + Root CA)" }
+                                                    ]
+                                                }
+                                            ]
+                                        }
+                                    },
+                                    {
+                                        "type": "QrCodeDisplay",
+                                        "mobile_web_allowed": false,
+                                        "properties": {
+                                            "id": "iam_qr_wireguard",
+                                            "title": "Step 1: Scan in Official WireGuard App",
+                                            "source_endpoint": "/api/v1/devices/mobile-web/latest-qr",
+                                            "caption": "Activates split-tunnel Layer-3 peer",
+                                            "refresh_seconds": 0
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    },
+                    {
+                        "type": "DataGrid",
+                        "mobile_web_allowed": true,
+                        "properties": {
+                            "id": "iam_devices_grid",
+                            "action": "/api/v1/devices",
+                            "behaviour": "api_call_active",
+                            "row_key": "device_id",
+                            "searchable": true,
+                            "paginated": true,
+                            "columns": [
+                                { "key": "machine_name", "header": "Endpoint", "format": "mono", "width": "180px" },
+                                { "key": "device_type", "header": "Scope", "format": "badge", "width": "120px" },
+                                { "key": "vpn_ip_address", "header": "VPN IP", "format": "mono", "width": "130px" },
+                                { "key": "bound_users", "header": "Bound Operators", "format": "text", "width": "200px" },
+                                { "key": "mtls_expires_at", "header": "mTLS Expiry", "format": "datetime", "width": "180px" },
+                                { "key": "is_active", "header": "Active", "format": "boolean", "width": "90px" }
+                            ],
+                            "row_actions": [
+                                {
+                                    "label": "Emergency Revoke",
+                                    "action": "/api/v1/devices/{device_id}",
+                                    "method": "DELETE",
+                                    "styleClass": "danger",
+                                    "requires_confirm": true,
+                                    "mobile_web_allowed": true
+                                }
+                            ]
+                        }
+                    }
+                ]
+            },
+            {
+                "type": "TabPanel",
+                "mobile_web_allowed": false,
+                "properties": {
+                    "title": "Forensic Access",
+                    "icon": "Gavel"
+                },
+                "children": [
+                    {
+                        "type": "AlertBanner",
+                        "mobile_web_allowed": false,
+                        "properties": {
+                            "severity": "warning",
+                            "title": "Forensic Access Control",
+                            "message": "Bulk extraction remains blocked across all endpoints unless a scoped Warrant with a verified SHA-256 PDF digest and expiry window is registered below."
+                        }
+                    },
+                    {
+                        "type": "ModalButton",
+                        "mobile_web_allowed": false,
+                        "properties": {
+                            "text": "+ Register Scoped Warrant",
+                            "modal_title": "Authorise Scoped Warrant Extraction Window",
+                            "styleClass": "primary",
+                            "icon": "DocumentLock",
+                            "form": {
+                                "type": "ActionForm",
+                                "mobile_web_allowed": false,
+                                "properties": {
+                                    "id": "iam_warrant_form",
+                                    "title": "Statutory / Judicial Warrant Metadata",
+                                    "target": "/api/v1/warrants",
+                                    "method": "POST",
+                                    "submit_text": "Commit Warrant to Hash-Chained Ledger",
+                                    "fields": [
+                                        {
+                                            "name": "warrant_reference",
+                                            "label": "Court / Warrant Reference",
+                                            "type": "text",
+                                            "placeholder": "e.g. SA-MAG-2026-00491",
+                                            "required": true
+                                        },
+                                        {
+                                            "name": "issuing_authority",
+                                            "label": "Issuing Court / Authority",
+                                            "type": "text",
+                                            "placeholder": "e.g. Magistrates Court of South Australia",
+                                            "required": true
+                                        },
+                                        {
+                                            "name": "document_sha256",
+                                            "label": "Signed Warrant PDF SHA-256 (64 Hex)",
+                                            "type": "text",
+                                            "placeholder": "64-character SHA-256 digest",
+                                            "required": true
+                                        },
+                                        {
+                                            "name": "target_user_id",
+                                            "label": "Designated Extraction Account UUID",
+                                            "type": "text",
+                                            "placeholder": "Auditor User UUID",
+                                            "required": true
+                                        },
+                                        {
+                                            "name": "allowed_route_prefix",
+                                            "label": "Scoped Route Prefix",
+                                            "type": "text",
+                                            "placeholder": "e.g. /api/osl/ledger",
+                                            "required": true
+                                        },
+                                        {
+                                            "name": "valid_hours",
+                                            "label": "Window Duration (Hours)",
+                                            "type": "number",
+                                            "default_value": "24",
+                                            "required": true
+                                        }
+                                    ]
+                                }
+                            }
+                        }
+                    },
+                    {
+                        "type": "DataGrid",
+                        "mobile_web_allowed": false,
+                        "properties": {
+                            "id": "iam_warrants_grid",
+                            "action": "/api/v1/warrants",
+                            "behaviour": "api_call_active",
+                            "row_key": "warrant_id",
+                            "searchable": true,
+                            "paginated": true,
+                            "columns": [
+                                { "key": "warrant_reference", "header": "Reference", "format": "mono", "width": "170px" },
+                                { "key": "issuing_authority", "header": "Authority", "format": "text", "width": "200px" },
+                                { "key": "target_username", "header": "Account", "format": "mono", "width": "130px" },
+                                { "key": "allowed_route_prefix", "header": "Scoped Prefix", "format": "mono", "width": "160px" },
+                                { "key": "valid_until", "header": "Expires", "format": "datetime", "width": "180px" },
+                                { "key": "is_revoked", "header": "Revoked", "format": "boolean", "width": "90px" }
+                            ],
+                            "row_actions": [
+                                {
+                                    "label": "Revoke Warrant",
+                                    "action": "/api/v1/warrants/{warrant_id}",
+                                    "method": "DELETE",
+                                    "styleClass": "danger",
+                                    "requires_confirm": true,
+                                    "mobile_web_allowed": false
+                                }
+                            ]
+                        }
+                    }
+                ]
+            },
+            {
+                "type": "TabPanel",
+                "mobile_web_allowed": true,
+                "properties": {
+                    "title": "Security Audit Chain",
+                    "icon": "ShieldCheckmark"
+                },
+                "children": [
+                    {
+                        "type": "DataGrid",
+                        "mobile_web_allowed": true,
+                        "properties": {
+                            "id": "iam_audit_grid",
+                            "action": "/api/v1/audit-log",
+                            "behaviour": "api_call_silent",
+                            "row_key": "audit_id",
+                            "searchable": true,
+                            "paginated": true,
+                            "columns": [
+                                { "key": "audit_id", "header": "#", "format": "mono", "width": "70px" },
+                                { "key": "event_time", "header": "Timestamp", "format": "datetime", "width": "180px" },
+                                { "key": "event_category", "header": "Category", "format": "badge", "width": "180px" },
+                                { "key": "actor_username", "header": "Actor", "format": "mono", "width": "130px" },
+                                { "key": "warrant_reference", "header": "Warrant", "format": "mono", "width": "140px" },
+                                { "key": "detail", "header": "Event Detail", "format": "text", "width": "auto" },
+                                { "key": "entry_hash", "header": "SHA-256 Chain", "format": "mono", "width": "160px" }
+                            ]
+                        }
+                    }
+                ]
+            }
+        ]
+    }
 }

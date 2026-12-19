@@ -1,0 +1,6 @@
+#!/usr/bin/with-contenv sh
+# ==============================================================================
+# CTS Zero Trust Engine - s6 Supervised WireGuard Socket Guardian Launcher
+# Copyright (C) 2026 Cel-Tech-Serv Pty Ltd - License: AGPL-3.0-or-later
+# ==============================================================================
+exec /usr/bin/cts_wg_guardian

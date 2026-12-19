@@ -1,156 +1,345 @@
 <!DOCTYPE html>
-<html lang="en">
+<!-- ========================================================================== -->
+<!-- CTS ZERO TRUST ENGINE (ZTE) - OPERATOR WEB ONBOARDING PORTAL               -->
+<!-- Copyright (C) 2026 Cel-Tech-Serv Pty Ltd (https://celtechserv.com)         -->
+<!--                                                                            -->
+<!-- License: GNU Affero General Public License v3.0 or later (AGPL-3.0-or-later) -->
+<!-- Attribution to Cel-Tech-Serv Pty Ltd must be preserved in all              -->
+<!-- redistributions and derivative works in accordance with AGPLv3 Section 7.  -->
+<!-- ========================================================================== -->
+<html lang="en-AU">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>CTS Secure Site | User Onboarding</title>
+    <title>Cel-Tech-Serv Pty Ltd | CTS Zero Trust Operator Onboarding</title>
     <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><polygon points=%225,100 40,15 75,100%22 fill=%22%233f5bca%22/></svg>">
     <style>
+        /* ====================================================================
+           SECTION 1: CEL-TECH-SERV PTY LTD BRAND PALETTE & CARD STYLING
+           ==================================================================== */
         :root {
-            --brand-blue: #3f5bca; 
-            --brand-green: #007b5f; 
+            --brand-blue: #3f5bca;
+            --brand-green: #007b5f;
             --bg-page: #f8fafc;
             --bg-card: #ffffff;
             --text-main: #1e293b;
             --text-muted: #64748b;
             --text-error: #dc2626;
+            --text-success: #059669;
             --border-color: #e2e8f0;
         }
-        
+
+        * {
+            box-sizing: border-box;
+        }
+
         body {
             margin: 0;
+            padding: 16px;
             font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
             background-color: var(--bg-page);
             color: var(--text-main);
             display: flex;
+            flex-direction: column;
             justify-content: center;
             align-items: center;
-            height: 100vh;
-        }
-        
-        .card {
-            background: var(--bg-card);
-            padding: 40px;
-            border-radius: 12px;
-            box-shadow: 0 10px 25px rgba(0,0,0,0.05);
-            width: 100%;
-            max-width: 400px;
-            text-align: center;
-            border-top: 5px solid var(--brand-green);
+            min-height: 100vh;
         }
 
-        h2 { color: var(--brand-green); margin-top: 0; }
-        p { color: var(--text-muted); margin-bottom: 30px; font-size: 15px; line-height: 1.5; }
-        
-        input {
+        .onboarding-card {
+            background: var(--bg-card);
+            padding: 38px 34px;
+            border-radius: 12px;
+            box-shadow: 0 10px 25px rgba(0, 0, 0, 0.06);
+            border: 1px solid var(--border-color);
+            border-top: 5px solid var(--brand-green);
             width: 100%;
-            padding: 12px;
-            margin-bottom: 15px;
+            max-width: 420px;
+            text-align: center;
+        }
+
+        h1 {
+            color: var(--text-main);
+            margin: 0 0 8px 0;
+            font-size: 22px;
+            letter-spacing: 0.5px;
+        }
+
+        .subtitle {
+            color: var(--text-muted);
+            margin: 0 0 24px 0;
+            font-size: 14px;
+            line-height: 1.5;
+        }
+
+        input[type="text"],
+        input[type="password"] {
+            width: 100%;
+            padding: 12px 14px;
+            margin-bottom: 14px;
             border: 1px solid var(--border-color);
             border-radius: 6px;
-            box-sizing: border-box;
-            font-size: 16px;
+            background-color: #f1f5f9;
+            color: var(--text-main);
+            font-size: 15px;
+            outline: none;
+            transition: border-color 0.2s, background-color 0.2s, box-shadow 0.2s;
+        }
+
+        input:focus {
+            border-color: var(--brand-blue);
+            background-color: #ffffff;
+            box-shadow: 0 0 0 2px rgba(63, 91, 202, 0.18);
+        }
+
+        .pin-input {
+            letter-spacing: 3px;
+            font-weight: bold;
+            text-align: center;
+            font-family: Consolas, monospace;
         }
 
         button {
             width: 100%;
             padding: 14px;
+            margin-top: 6px;
             background-color: var(--brand-green);
-            color: white;
+            color: #ffffff;
             border: none;
             border-radius: 6px;
-            font-size: 16px;
+            font-size: 14px;
             font-weight: bold;
+            text-transform: uppercase;
+            letter-spacing: 0.8px;
             cursor: pointer;
-            transition: background 0.2s;
+            transition: background-color 0.2s;
+            box-shadow: 0 2px 4px rgba(0, 123, 95, 0.2);
         }
-        
-        button:hover { background-color: #046c54; }
-        button:disabled { background-color: #94a3b8; cursor: not-allowed; }
-        
-        .error { color: var(--text-error); font-weight: bold; margin-top: 15px; }
-        .success { color: var(--brand-green); font-weight: bold; margin-top: 15px; }
-        .download-link { color: var(--brand-blue); text-decoration: none; font-weight: bold; }
+
+        button:hover {
+            background-color: #046c54;
+        }
+
+        button:disabled {
+            background-color: #94a3b8;
+            box-shadow: none;
+            cursor: not-allowed;
+        }
+
+        .status {
+            margin-top: 18px;
+            font-size: 14px;
+            color: var(--text-muted);
+            min-height: 20px;
+            line-height: 1.5;
+        }
+
+        .error {
+            margin-top: 18px;
+            font-size: 14px;
+            color: var(--text-error);
+            font-weight: 600;
+            line-height: 1.4;
+        }
+
+        .success {
+            margin-top: 18px;
+            font-size: 14px;
+            color: var(--text-success);
+            font-weight: 600;
+            line-height: 1.6;
+        }
+
+        .download-link {
+            display: inline-block;
+            margin-top: 14px;
+            color: var(--brand-blue);
+            text-decoration: none;
+            font-weight: bold;
+            border: 1px solid var(--brand-blue);
+            padding: 10px 18px;
+            border-radius: 6px;
+            background-color: rgba(63, 91, 202, 0.06);
+            transition: background-color 0.2s;
+        }
+
+        .download-link:hover {
+            background-color: rgba(63, 91, 202, 0.16);
+        }
+
+        footer {
+            margin-top: 20px;
+            font-size: 12px;
+            color: var(--text-muted);
+            text-align: center;
+        }
     </style>
 </head>
 <body>
-    <div class="card">
-        <h2>Cel-Tech-Serv User Setup</h2>
-        <p>Please enter the 6-digit PIN from your onboarding email, along with your assigned username and a secure password.</p>
-        
-        <input type="text" id="pinInput" placeholder="6-Digit Setup PIN" maxlength="6">
-        <input type="text" id="usernameInput" placeholder="Assigned Username">
-        <input type="password" id="passwordInput" placeholder="Create Secure Password">
-        
-        <button id="claimBtn" onclick="submitUserClaim()">Generate Cryptographic Keys</button>
-        <div id="statusText"></div>
+    <!-- ======================================================================
+         SECTION 2: ONBOARDING FORM CARD
+         ====================================================================== -->
+    <div class="onboarding-card">
+        <!-- Cel-Tech-Serv Pty Ltd Emblem -->
+        <svg viewBox="0 0 100 100" width="56" height="56" style="margin-bottom: 12px; display: inline-block;">
+            <defs>
+                <mask id="cts-gap-mask-user">
+                    <rect width="100" height="100" fill="white" />
+                    <polygon points="5,100 40,15 75,100" fill="black" stroke="black" stroke-width="3.5" stroke-linejoin="miter"/>
+                </mask>
+            </defs>
+            <polygon points="50,100 75,40 100,100" fill="var(--brand-green)" mask="url(#cts-gap-mask-user)"/>
+            <polygon points="5,100 40,15 75,100" fill="var(--brand-blue)"/>
+        </svg>
+
+        <h1>CTS Operator Onboarding</h1>
+        <p class="subtitle">
+            Enter the one-time 6-digit Setup PIN from your onboarding email, your assigned username, and a master password (8&ndash;128 characters) to seal your cryptographic <code>.cai</code> vault.
+        </p>
+
+        <div id="onboardingFormFields">
+            <input type="text" id="pinInput" class="pin-input" placeholder="6-DIGIT SETUP PIN" maxlength="6" inputmode="numeric" autocomplete="one-time-code">
+            <input type="text" id="usernameInput" placeholder="Assigned Username (e.g. operator.name)" maxlength="64" autocomplete="username">
+            <input type="password" id="passwordInput" placeholder="Create Master Password (min 8 chars)" maxlength="128" autocomplete="new-password">
+            <input type="password" id="confirmPasswordInput" placeholder="Confirm Master Password" maxlength="128" autocomplete="new-password">
+
+            <button id="claimBtn" type="button">Mint &amp; Download .CAI Vault</button>
+        </div>
+
+        <div id="statusText" class="status"></div>
     </div>
 
+    <footer>
+        CTS Zero Trust Engine &copy; 2026 Cel-Tech-Serv Pty Ltd &bull; Licensed under AGPL-3.0-or-later
+    </footer>
+
+    <!-- ======================================================================
+         SECTION 3: SCHEMA V3 .CAI CLAIM & DOWNLOAD CONTROLLER
+         ====================================================================== -->
     <script>
-        async function submitUserClaim() {
-            const pin = document.getElementById('pinInput').value.trim();
-            const user = document.getElementById('usernameInput').value.trim();
-            const pass = document.getElementById('passwordInput').value.trim();
-            const btn = document.getElementById('claimBtn');
-            const statusText = document.getElementById('statusText');
+        (() => {
+            "use strict";
 
-            if (!pin || !user || !pass) {
-                statusText.className = 'error';
-                statusText.innerText = "Please fill out all fields.";
-                return;
+            const pinEl = document.getElementById("pinInput");
+            const userEl = document.getElementById("usernameInput");
+            const passEl = document.getElementById("passwordInput");
+            const confirmEl = document.getElementById("confirmPasswordInput");
+            const formFieldsEl = document.getElementById("onboardingFormFields");
+            const claimBtn = document.getElementById("claimBtn");
+            const statusText = document.getElementById("statusText");
+
+            // Strict CWE-20 pre-flight patterns matching zero_trust_engine.cpp
+            const PIN_REGEX = /^[0-9]{6}$/;
+            const USERNAME_REGEX = /^[A-Za-z0-9][A-Za-z0-9_.-]{2,63}$/;
+
+            function setStatus(cssClass, message) {
+                statusText.className = cssClass;
+                statusText.textContent = message;
             }
 
-            btn.disabled = true;
-            statusText.className = '';
-            statusText.innerText = "Generating Zero-Trust Profile... Please wait.";
+            async function submitUserClaim() {
+                const pin = pinEl.value.trim();
+                const user = userEl.value.trim();
+                // Do NOT trim password: preserve exact byte sequence for Argon2id derivation
+                const pass = passEl.value;
+                const confirmPass = confirmEl.value;
 
-            try {
-                const response = await fetch('/user-claim', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ pin: pin, username: user, pass: pass })
-                });
-
-                const data = await response.json();
-
-                if (response.ok) {
-                    const byteCharacters = atob(data.cai_payload);
-                    const byteNumbers = new Array(byteCharacters.length);
-                    for (let i = 0; i < byteCharacters.length; i++) {
-                        byteNumbers[i] = byteCharacters.charCodeAt(i);
-                    }
-                    const byteArray = new Uint8Array(byteNumbers);
-                    const blob = new Blob([byteArray], {type: 'application/octet-stream'});
-                    const url = window.URL.createObjectURL(blob);
-                    
-                    const a = document.createElement('a');
-                    a.style.display = 'none';
-                    a.href = url;
-                    a.download = 'cts_user_key.cai'; 
-                    document.body.appendChild(a);
-                    a.click();
-                    window.URL.revokeObjectURL(url);
-
-                    statusText.className = 'success';
-                    statusText.innerHTML = "Keys successfully generated.<br>Gateway Locked.<br><br><a href='/download/client' class='download-link'>Download CTS Windows Client</a>";
-                    
-                    document.getElementById('pinInput').style.display = 'none';
-                    document.getElementById('usernameInput').style.display = 'none';
-                    document.getElementById('passwordInput').style.display = 'none';
-                    btn.style.display = 'none';
-
-                    setTimeout(() => location.reload(), 3000);
-                } else {
-                    statusText.className = 'error';
-                    statusText.innerText = data.error || "Provisioning failed.";
-                    btn.disabled = false;
+                if (!pin || !user || !pass || !confirmPass) {
+                    setStatus("error", "Please complete all fields.");
+                    return;
                 }
-            } catch (err) {
-                statusText.className = 'error';
-                statusText.innerText = "Network Error: Server dropped the connection.";
-                btn.disabled = false;
+                if (!PIN_REGEX.test(pin)) {
+                    setStatus("error", "Setup PIN must be 6 numeric digits.");
+                    return;
+                }
+                if (!USERNAME_REGEX.test(user)) {
+                    setStatus("error", "Username must be 3–64 characters (letters, numbers, '.', '_', '-') starting with a letter or number.");
+                    return;
+                }
+                if (pass.length < 8 || pass.length > 128) {
+                    setStatus("error", "Master password must be between 8 and 128 characters.");
+                    return;
+                }
+                if (pass !== confirmPass) {
+                    setStatus("error", "Passwords do not match.");
+                    return;
+                }
+
+                claimBtn.disabled = true;
+                setStatus("status", "Sealing Argon2id + mTLS Zero-Trust .cai profile...");
+
+                try {
+                    const response = await fetch("/user-claim", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ pin: pin, username: user, pass: pass }),
+                        cache: "no-store"
+                    });
+
+                    // Scrub plaintext password fields from DOM immediately after dispatch
+                    passEl.value = "";
+                    confirmEl.value = "";
+
+                    let data = {};
+                    try {
+                        data = await response.json();
+                    } catch (_) {
+                        data = {};
+                    }
+
+                    if (response.ok && data.status === "success" && typeof data.cai_payload === "string") {
+                        // Save Base64-armoured Schema v3 .cai text directly (no binary atob decode)
+                        const blob = new Blob([data.cai_payload], { type: "text/plain;charset=utf-8" });
+                        const url = window.URL.createObjectURL(blob);
+
+                        const anchor = document.createElement("a");
+                        anchor.style.display = "none";
+                        anchor.href = url;
+                        anchor.download = `${user}_cts_secure_profile.cai`;
+                        document.body.appendChild(anchor);
+                        anchor.click();
+                        document.body.removeChild(anchor);
+                        window.URL.revokeObjectURL(url);
+
+                        // Hide consumed form inputs; keep client download link accessible
+                        formFieldsEl.style.display = "none";
+                        statusText.className = "success";
+                        statusText.replaceChildren();
+
+                        const line1 = document.createElement("div");
+                        line1.textContent = "Cryptographic .cai vault downloaded and Onboarding Gateway locked.";
+
+                        const line2 = document.createElement("div");
+                        line2.style.fontSize = "13px";
+                        line2.style.color = "#475569";
+                        line2.style.marginTop = "6px";
+                        line2.textContent = "Import the .cai file into your CTS Zero Trust Desktop Client using the Master Password you just created.";
+
+                        const dlLink = document.createElement("a");
+                        dlLink.href = "/download/client";
+                        dlLink.className = "download-link";
+                        dlLink.textContent = "Download CTS Desktop Client";
+
+                        statusText.append(line1, line2, dlLink);
+                    } else {
+                        setStatus("error", data.error || `Onboarding rejected (HTTP ${response.status}).`);
+                        claimBtn.disabled = false;
+                    }
+                } catch (_) {
+                    passEl.value = "";
+                    confirmEl.value = "";
+                    setStatus("error", "Network error: unable to reach the CTS Onboarding Gateway.");
+                    claimBtn.disabled = false;
+                }
             }
-        }
+
+            claimBtn.addEventListener("click", submitUserClaim);
+            confirmEl.addEventListener("keydown", (ev) => {
+                if (ev.key === "Enter") {
+                    submitUserClaim();
+                }
+            });
+        })();
     </script>
 </body>
 </html>

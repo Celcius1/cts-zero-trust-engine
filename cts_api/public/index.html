@@ -1,14 +1,25 @@
 <!DOCTYPE html>
-<html lang="en">
+<!-- ========================================================================== -->
+<!-- CTS ZERO TRUST ENGINE (ZTE) - FACTORY MASTER ADMIN BOOTSTRAP PORTAL        -->
+<!-- Copyright (C) 2026 Cel-Tech-Serv Pty Ltd (https://celtechserv.com)         -->
+<!--                                                                            -->
+<!-- License: GNU Affero General Public License v3.0 or later (AGPL-3.0-or-later) -->
+<!-- Attribution to Cel-Tech-Serv Pty Ltd must be preserved in all              -->
+<!-- redistributions and derivative works in accordance with AGPLv3 Section 7.  -->
+<!-- ========================================================================== -->
+<html lang="en-AU">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>CTS Secure Site | Factory Bootstrap</title>
+    <title>Cel-Tech-Serv Pty Ltd | CTS Factory Bootstrap</title>
     <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><polygon points=%225,100 40,15 75,100%22 fill=%22%233f5bca%22/></svg>">
     <style>
+        /* ====================================================================
+           SECTION 1: CEL-TECH-SERV PTY LTD BRAND PALETTE & CARD LAYOUT
+           ==================================================================== */
         :root {
-            --brand-blue: #3f5bca; 
-            --brand-green: #007b5f; 
+            --brand-blue: #3f5bca;
+            --brand-green: #007b5f;
             --bg-page: #f8fafc;
             --bg-card: #ffffff;
             --text-main: #1e293b;
@@ -17,43 +28,62 @@
             --text-success: #059669;
             --border-color: #e2e8f0;
         }
-        
+
+        * {
+            box-sizing: border-box;
+        }
+
         body {
             margin: 0;
+            padding: 16px;
             font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
             background-color: var(--bg-page);
             color: var(--text-main);
             display: flex;
+            flex-direction: column;
             justify-content: center;
             align-items: center;
-            height: 100vh;
+            min-height: 100vh;
         }
 
         .bootstrap-container {
             background-color: var(--bg-card);
-            padding: 40px;
+            padding: 38px 34px;
             border-radius: 12px;
-            box-shadow: 0 10px 25px rgba(0,0,0,0.05);
+            box-shadow: 0 10px 25px rgba(0, 0, 0, 0.06);
             border: 1px solid var(--border-color);
+            border-top: 5px solid var(--brand-blue);
             text-align: center;
             width: 100%;
-            max-width: 400px;
-            border-top: 5px solid var(--brand-blue);
+            max-width: 420px;
         }
 
-        input[type="text"], input[type="password"] {
-            width: 85%;
-            padding: 12px;
-            margin: 10px 0;
+        h1 {
+            margin: 0 0 8px 0;
+            font-size: 22px;
+            letter-spacing: 0.8px;
+        }
+
+        .subtitle {
+            color: var(--text-muted);
+            font-size: 13px;
+            margin: 0 0 24px 0;
+            line-height: 1.5;
+        }
+
+        input[type="text"],
+        input[type="password"] {
+            width: 100%;
+            padding: 12px 14px;
+            margin-bottom: 12px;
             border-radius: 6px;
             border: 1px solid var(--border-color);
             background-color: #f1f5f9;
             color: var(--text-main);
-            font-size: 16px;
+            font-size: 15px;
             text-align: center;
             outline: none;
-            transition: all 0.2s;
-            box-sizing: border-box;
+            transition: border-color 0.2s, background-color 0.2s, box-shadow 0.2s;
         }
 
         input:focus {
@@ -62,20 +92,26 @@
             box-shadow: 0 0 0 2px rgba(63, 91, 202, 0.2);
         }
 
+        .pin-input {
+            letter-spacing: 3px;
+            font-weight: bold;
+            font-family: Consolas, monospace;
+        }
+
         button {
-            width: 85%;
+            width: 100%;
             padding: 14px;
-            margin-top: 15px;
+            margin-top: 8px;
             border: none;
             border-radius: 6px;
             background-color: var(--brand-green);
-            color: white;
+            color: #ffffff;
             font-size: 14px;
             font-weight: bold;
             cursor: pointer;
             transition: background-color 0.2s;
             text-transform: uppercase;
-            letter-spacing: 1px;
+            letter-spacing: 0.8px;
             box-shadow: 0 2px 4px rgba(0, 123, 95, 0.2);
         }
 
@@ -89,9 +125,9 @@
             cursor: not-allowed;
         }
 
-        .status { margin-top: 20px; font-size: 14px; color: var(--text-muted); min-height: 20px; }
-        .error { margin-top: 20px; font-size: 14px; color: var(--text-error); font-weight: bold; }
-        .success { margin-top: 20px; font-size: 14px; color: var(--text-success); line-height: 1.5; font-weight: 500; }
+        .status { margin-top: 18px; font-size: 14px; color: var(--text-muted); min-height: 20px; }
+        .error { margin-top: 18px; font-size: 14px; color: var(--text-error); font-weight: 600; line-height: 1.4; }
+        .success { margin-top: 18px; font-size: 14px; color: var(--text-success); line-height: 1.6; font-weight: 600; }
 
         .download-link {
             display: inline-block;
@@ -100,18 +136,30 @@
             text-decoration: none;
             font-weight: bold;
             border: 1px solid var(--brand-blue);
-            padding: 8px 16px;
-            border-radius: 4px;
-            transition: all 0.2s;
-            background-color: rgba(63, 91, 202, 0.05);
+            padding: 10px 18px;
+            border-radius: 6px;
+            background-color: rgba(63, 91, 202, 0.06);
+            transition: background-color 0.2s;
         }
-        
-        .download-link:hover { background-color: rgba(63, 91, 202, 0.15); }
+
+        .download-link:hover {
+            background-color: rgba(63, 91, 202, 0.16);
+        }
+
+        footer {
+            margin-top: 20px;
+            font-size: 12px;
+            color: var(--text-muted);
+            text-align: center;
+        }
     </style>
 </head>
 <body>
+    <!-- ======================================================================
+         SECTION 2: FACTORY OOBE HANDOVER CARD
+         ====================================================================== -->
     <div class="bootstrap-container">
-        <svg viewBox="0 0 100 100" width="60" height="60" style="margin-bottom: 15px; display: inline-block;">
+        <svg viewBox="0 0 100 100" width="58" height="58" style="margin-bottom: 14px; display: inline-block;">
             <defs>
                 <mask id="gap-mask-login">
                     <rect width="100" height="100" fill="white" />
@@ -122,85 +170,156 @@
             <polygon points="5,100 40,15 75,100" fill="var(--brand-blue)"/>
         </svg>
 
-        <h1 style="margin-top: 0; font-size: 22px; letter-spacing: 1px;">Zero-Trust Handover</h1>
-        <p style="color: var(--text-muted); font-size: 13px; margin-bottom: 25px; line-height: 1.4;">Enter the 4-digit terminal PIN and secure your master credentials.</p>
-        
-        <input type="text" id="pinInput" placeholder="6-DIGIT PIN (CAI_INIT)" maxlength="6" style="letter-spacing: 2px; font-weight: bold; text-align: center;">
-        <input type="text" id="usernameInput" placeholder="Admin Username">
-        <input type="password" id="passwordInput" placeholder="Master Password">
-        
-        <button id="authBtn" onclick="submitClaim()">Claim Server & Download Key</button>
+        <h1>Zero-Trust Handover</h1>
+        <p class="subtitle">
+            Enter the one-time 6-digit Builder PIN from the server logs and set your Master Administrator credentials (8&ndash;128 characters).
+        </p>
+
+        <div id="claimFormFields">
+            <input type="text" id="pinInput" class="pin-input" placeholder="6-DIGIT BUILDER PIN" maxlength="6" inputmode="numeric" autocomplete="one-time-code">
+            <input type="text" id="usernameInput" placeholder="Admin Username (e.g. admin)" maxlength="64" autocomplete="username">
+            <input type="password" id="passwordInput" placeholder="Master Password (min 8 chars)" maxlength="128" autocomplete="new-password">
+            <input type="password" id="confirmPasswordInput" placeholder="Confirm Master Password" maxlength="128" autocomplete="new-password">
+
+            <button id="authBtn" type="button">Claim Server &amp; Download .CAI Key</button>
+        </div>
+
         <div id="statusText" class="status"></div>
     </div>
-    
+
+    <footer>
+        CTS Zero Trust Engine &copy; 2026 Cel-Tech-Serv Pty Ltd &bull; Licensed under AGPL-3.0-or-later
+    </footer>
+
+    <!-- ======================================================================
+         SECTION 3: FACTORY /CLAIM SUBMISSION & .CAI BLOB DOWNLOADER
+         ====================================================================== -->
     <script>
-        async function submitClaim() {
-            const pin = document.getElementById('pinInput').value;
-            const username = document.getElementById('usernameInput').value;
-            const pass = document.getElementById('passwordInput').value;
-            const statusText = document.getElementById('statusText');
-            const btn = document.getElementById('authBtn');
-            
-            if (!pin || !username || !pass) {
-                statusText.className = 'error';
-                statusText.innerText = "Please fill out all fields.";
-                return;
-            }
-            if (pin.length !== 6) {
-                statusText.className = 'error';
-                statusText.innerText = "PIN must be exactly 6 digits.";
-                return;
-            }
-            
-            btn.disabled = true;
-            statusText.className = 'status';
-            statusText.innerText = "Provisioning Master Server...";
-            
-            try {
-                // Hitting the C++ Core's active Handover Endpoint
-                const response = await fetch('/claim', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ pin: pin, username: username, pass: pass })
-                });
-                
-                const data = await response.json();
-                
-                if (response.ok && data.status === 'success') {
-                    statusText.className = 'success';
-                    
-                    // Trigger native browser download of the Builder's Key
-                    const fileContent = data.cai_payload;
-                    const blob = new Blob([fileContent], { type: 'text/plain' });
-                    const url = window.URL.createObjectURL(blob);
-                    
-                    const a = document.createElement('a');
-                    a.style.display = 'none';
-                    a.href = url;
-                    a.download = 'cts_builders_key.cai'; 
-                    document.body.appendChild(a);
-                    a.click();
-                    window.URL.revokeObjectURL(url);
+        (() => {
+            "use strict";
 
-                    statusText.innerHTML = "Server successfully claimed.<br>Booting Main API...<br><br><a href='/download/client' class='download-link'>Download CTS Windows Client</a>";
-                    document.getElementById('pinInput').style.display = 'none';
-                    document.getElementById('usernameInput').style.display = 'none';
-                    document.getElementById('passwordInput').style.display = 'none';
-                    btn.style.display = 'none';
+            const pinEl = document.getElementById("pinInput");
+            const usernameEl = document.getElementById("usernameInput");
+            const passEl = document.getElementById("passwordInput");
+            const confirmEl = document.getElementById("confirmPasswordInput");
+            const formFieldsEl = document.getElementById("claimFormFields");
+            const authBtn = document.getElementById("authBtn");
+            const statusText = document.getElementById("statusText");
 
-                    // Force a page reload after 3 seconds to exit OOBE mode visually
-                    setTimeout(() => location.reload(), 3000);
-                } else {
-                    statusText.className = 'error';
-                    statusText.innerText = data.error || "Provisioning failed.";
-                    btn.disabled = false;
+            // Strict CWE-20 pre-flight allow-lists matching zero_trust_engine.cpp
+            const PIN_REGEX = /^[0-9]{6}$/;
+            const USERNAME_REGEX = /^[A-Za-z0-9][A-Za-z0-9_.-]{2,63}$/;
+
+            function setStatus(cssClass, message) {
+                statusText.className = cssClass;
+                statusText.textContent = message;
+            }
+
+            async function submitClaim() {
+                const pin = pinEl.value.trim();
+                const username = usernameEl.value.trim();
+                // Preserve exact password bytes for Argon2id derivation (no trim)
+                const pass = passEl.value;
+                const confirmPass = confirmEl.value;
+
+                if (!pin || !username || !pass || !confirmPass) {
+                    setStatus("error", "Please complete all fields.");
+                    return;
                 }
-            } catch (err) {
-                statusText.className = 'error';
-                statusText.innerText = "Network Error: Server dropped the connection.";
-                btn.disabled = false;
+                if (!PIN_REGEX.test(pin)) {
+                    setStatus("error", "Builder PIN must be 6 numeric digits.");
+                    return;
+                }
+                if (!USERNAME_REGEX.test(username)) {
+                    setStatus("error", "Username must be 3–64 characters (letters, numbers, '.', '_', '-') starting with a letter or number.");
+                    return;
+                }
+                if (pass.length < 8 || pass.length > 128) {
+                    setStatus("error", "Master password must be between 8 and 128 characters.");
+                    return;
+                }
+                if (pass !== confirmPass) {
+                    setStatus("error", "Master passwords do not match.");
+                    return;
+                }
+
+                authBtn.disabled = true;
+                setStatus("status", "Provisioning Master Administrator & sealing Schema v3 .cai vault...");
+
+                try {
+                    const response = await fetch("/claim", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ pin: pin, username: username, pass: pass }),
+                        cache: "no-store"
+                    });
+
+                    // Wipe plaintext passwords from DOM immediately after request dispatch
+                    passEl.value = "";
+                    confirmEl.value = "";
+
+                    let data = {};
+                    try {
+                        data = await response.json();
+                    } catch (_) {
+                        data = {};
+                    }
+
+                    if (response.ok && data.status === "success" && typeof data.cai_payload === "string") {
+                        // Save Base64-armoured Schema v3 .cai directly as UTF-8 text
+                        const blob = new Blob([data.cai_payload], { type: "text/plain;charset=utf-8" });
+                        const url = window.URL.createObjectURL(blob);
+
+                        const anchor = document.createElement("a");
+                        anchor.style.display = "none";
+                        anchor.href = url;
+                        anchor.download = `${username}_cts_builders_key.cai`;
+                        document.body.appendChild(anchor);
+                        anchor.click();
+                        document.body.removeChild(anchor);
+
+                        // Delay URL revocation by 1s so browser download managers finish reading the Blob
+                        window.setTimeout(() => window.URL.revokeObjectURL(url), 1000);
+
+                        formFieldsEl.style.display = "none";
+                        statusText.className = "success";
+                        statusText.replaceChildren();
+
+                        const msg1 = document.createElement("div");
+                        msg1.textContent = "Master .cai vault generated and Public OOBE Gateway locked.";
+
+                        const msg2 = document.createElement("div");
+                        msg2.style.fontSize = "13px";
+                        msg2.style.color = "#475569";
+                        msg2.style.marginTop = "6px";
+                        msg2.textContent = `Saved as ${username}_cts_builders_key.cai — adopt this file in your CTS Zero Trust Desktop Client.`;
+
+                        const dlLink = document.createElement("a");
+                        dlLink.href = "/download/client";
+                        dlLink.className = "download-link";
+                        dlLink.textContent = "Download CTS Desktop Client";
+
+                        statusText.append(msg1, msg2, dlLink);
+                    } else {
+                        setStatus("error", data.error || `Provisioning failed (HTTP ${response.status}).`);
+                        authBtn.disabled = false;
+                    }
+                } catch (err) {
+                    passEl.value = "";
+                    confirmEl.value = "";
+                    const detail = (err && err.message) ? err.message : "Unable to reach onboarding endpoint.";
+                    setStatus("error", `Request error: ${detail}`);
+                    authBtn.disabled = false;
+                }
             }
-        }
+
+            authBtn.addEventListener("click", submitClaim);
+            confirmEl.addEventListener("keydown", (ev) => {
+                if (ev.key === "Enter") {
+                    submitClaim();
+                }
+            });
+        })();
     </script>
 </body>
 </html>
