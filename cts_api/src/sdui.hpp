@@ -16,6 +16,7 @@
 #pragma once
 
 #include "cstdint"
+#include "db_engine.hpp"
 #include "memory"
 #include "nlohmann/json.hpp"
 #include "string"
@@ -554,13 +555,41 @@ public:
     std::string render() const;
 };
 
-// Loads sdui_core.json and all sdui_apps.d/*.json manifests using race-free
-// POSIX openat(O_NOFOLLOW | O_CLOEXEC), validates all action endpoints against
-// CWE-20 relative-path rules, and prunes unauthorised roles and mobile_web nodes.
-bool build_filtered_dashboard_json(std::string_view caller_role,
-                                   std::string_view caller_device_type,
-                                   const std::unordered_set< std::string >& active_app_ids,
-                                   std::string& out_json);
+// ==============================================================================
+// [LANDMARK START: SECTION_SDUI_DYNAMIC_CONTROL_PANEL_AND_STUDIO_DECLS]
+// DYNAMIC ADMIN CONTROL PANEL, APP RBAC SUB-MENUS & WYSIWYG STUDIO HOOKS
+// Copyright (C) 2026 Cel-Tech-Serv Pty Ltd - License: AGPL-3.0-or-later
+// ==============================================================================
+
+// Represents an RBAC / administration sub-menu TabPanel dynamically registered
+// over AF_UNIX app_registry.sock by a running external apps/ container.
+struct DynamicAdminTabSpec {
+    std::string owner_app_id{};
+    nlohmann::json tab_panel_json{};
+};
+
+// Auto-generates the caller-scoped Administration Control Panel ('admin_identity')
+// directly from C++ primitives (Tenancies & Realms, Scoped Operators & RBAC,
+// Grafted App RBAC Sub-Menus, Scoped Endpoints & 2-QR, Root-only Forensic
+// Digital Warrants, and Scoped SHA-256 Security Audit Chain).
+nlohmann::json build_dynamic_admin_control_panel_json(
+    const CTS::DB::CallerIdentityScope& caller,
+    const std::vector< DynamicAdminTabSpec >& dynamic_admin_tabs);
+
+// Atomically writes the canonical source-generated admin_provision.json to
+// sdui_apps.d/ on boot and whenever app RBAC sub-menus register or deregister.
+bool sync_generated_admin_manifest_to_disk(
+    const std::vector< DynamicAdminTabSpec >& dynamic_admin_tabs);
+
+// Loads sdui_core.json, injects the live C++ source-generated Administration
+// Control Panel for authorised callers, loads active sdui_apps.d/*.json manifests
+// via race-free openat(O_NOFOLLOW | O_CLOEXEC), and prunes by tenancy/role/surface.
+bool build_filtered_dashboard_json(
+    const CTS::DB::CallerIdentityScope& caller,
+    std::string_view caller_device_type,
+    const std::unordered_set< std::string >& active_app_ids,
+    const std::vector< DynamicAdminTabSpec >& dynamic_admin_tabs,
+    std::string& out_json);
 
 // Loads per-user SDUI extension tabs from user_extensions.d/ strictly matching
 // target_user_id (or global extensions) and prunes by role and caller_device_type.
@@ -568,30 +597,38 @@ bool build_filtered_user_extensions_json(std::string_view target_user_id,
                                          std::string_view caller_role,
                                          std::string_view caller_device_type,
                                          std::string& out_json);
-// ==============================================================================
-// SECTION: SDUI VISUAL LAYOUT BUILDER & APP AUTO-REGISTRATION HOOKS
-// Copy and paste directly above `} // namespace SDUI` in sdui.hpp.
-// Copyright (C) 2026 Cel-Tech-Serv Pty Ltd - License: AGPL-3.0-or-later
-// ==============================================================================
 
 // Returns the machine-readable schema of all 24 supported SDUI primitives,
-// field types, and action behaviours so a point-and-click Layout Builder app
-// can dynamically build its drag-and-drop palette without hardcoding widgets.
+// field types, roles, and WYSIWYG design_mode properties.
 std::string get_component_catalogue_schema_json();
 
-// Validates an auto-generated app manifest or point-and-click edited JSON tree
-// against CWE-20 component type allow-lists, relative endpoint rules, and
-// maximum nesting depth.
+// Validates a standalone SDUI component node tree (e.g. a registered app's
+// admin_tabs TabPanel or a WYSIWYG preview subtree) against CWE-20 rules.
+bool validate_sdui_component_node(const nlohmann::json& node,
+                                  std::string& out_error,
+                                  int max_depth = 18);
+
+// Validates a full AppLayout manifest against CWE-20 component type allow-lists,
+// relative endpoint rules, and maximum nesting depth.
 bool validate_sdui_app_manifest(const nlohmann::json& manifest,
                                 std::string& out_error,
-                                int max_depth = 16);
+                                int max_depth = 18);
+
+// Network-isolated layout catalogue & reader for the standalone WYSIWYG SDUI
+// Layout Studio container (eliminates shared filesystem mounts across containers).
+bool list_sdui_app_manifests_json(std::string& out_json);
+bool read_sdui_app_manifest_json(std::string_view app_id,
+                                 std::string& out_json,
+                                 std::string& out_error);
 
 // Atomically validates and persists an SDUI app layout into sdui_apps.d/ using
-// openat() + fsync() + renameat(). Protects hardcoded engine manifests marked
-// with `"engine_protected": true` unless allow_engine_override is true.
+// openat() + fsync() + renameat().
 bool save_sdui_app_manifest_atomic(std::string_view app_id,
                                    const std::string& raw_manifest_json,
                                    bool allow_engine_override,
-                                   std::string& out_error);                                         
+                                   std::string& out_error);
+// ==============================================================================
+// [LANDMARK END: SECTION_SDUI_DYNAMIC_CONTROL_PANEL_AND_STUDIO_DECLS]
+// ==============================================================================
 } // namespace SDUI
 } // namespace CTS

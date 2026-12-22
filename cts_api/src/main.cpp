@@ -52,7 +52,8 @@
 namespace {
 
 // ==============================================================================
-// SECTION 1: GLOBAL THREAD-SAFE GATEWAY STATE & SESSION VAULT
+// [LANDMARK START: SECTION_1_AND_2_MULTITENANT_STATE_AND_APP_REGISTRY]
+// SECTION 1: GLOBAL THREAD-SAFE GATEWAY STATE & MULTI-TENANT SESSION VAULT
 // ==============================================================================
 std::string g_current_builders_pin;
 std::mutex g_bootstrap_mutex;
@@ -65,11 +66,31 @@ struct SessionData {
     std::string user_id;
     std::string username;
     std::string role;
+    std::string tenancy_id{"root"};
+    std::string parent_tenancy_id{};
+    std::string tenancy_tier{"ROOT"};
+    bool is_server_owner{false};
     std::string device_id;
     std::string device_type;         // "desktop", "mobile", or "mobile_web"
     std::string bound_cert_sha256;   // Cryptographic mTLS channel binding
     std::chrono::steady_clock::time_point idle_expiry;
     std::chrono::steady_clock::time_point hard_expiry;
+
+    CTS::DB::CallerIdentityScope to_identity_scope() const {
+        return CTS::DB::CallerIdentityScope{
+            user_id,
+            username,
+            role,
+            tenancy_id,
+            parent_tenancy_id,
+            tenancy_tier,
+            is_server_owner
+        };
+    }
+
+    bool is_root_infrastructure_admin() const noexcept {
+        return is_server_owner || (role == "Administrator" && tenancy_id == "root");
+    }
 };
 
 std::unordered_map< std::string, SessionData > g_active_sessions;
@@ -86,7 +107,7 @@ std::mutex g_qr_cache_mutex;
 
 // ==============================================================================
 // SECTION 2: DYNAMIC APP CONTAINER REGISTRY, AF_UNIX SOCKET & LIVENESS MONITOR
-// Controls gateway_routes.json automatically based on running app containers.
+// Controls gateway_routes.json and live Admin Control Panel RBAC sub-menus.
 // Copyright (C) 2026 Cel-Tech-Serv Pty Ltd - License: AGPL-3.0-or-later
 // ==============================================================================
 
@@ -111,6 +132,8 @@ struct RouteTarget {
     bool mobile_web_allowed{false};
     std::vector< std::string > mobile_web_methods;
     std::vector< std::string > mobile_web_prefixes;
+    std::string layout_api_prefix{};
+    std::vector< nlohmann::json > admin_tabs{};
     int consecutive_failures{0};
 };
 
@@ -161,7 +184,9 @@ bool persist_active_gateway_routes_locked() {
             {"managed_apps",        rt.managed_apps},
             {"mobile_web_allowed",  rt.mobile_web_allowed},
             {"mobile_web_methods",  rt.mobile_web_methods},
-            {"mobile_web_prefixes", rt.mobile_web_prefixes}
+            {"mobile_web_prefixes", rt.mobile_web_prefixes},
+            {"layout_api_prefix",   rt.layout_api_prefix},
+            {"admin_tabs",          rt.admin_tabs}
         });
     }
 
@@ -184,6 +209,31 @@ std::unordered_set< std::string > snapshot_active_app_ids() {
     return active;
 }
 
+// Snapshots dynamic Admin Control Panel RBAC sub-menus registered by running apps
+std::vector< CTS::SDUI::DynamicAdminTabSpec > snapshot_dynamic_admin_tabs() {
+    std::vector< std::pair< std::string, CTS::SDUI::DynamicAdminTabSpec > > keyed;
+    {
+        std::shared_lock< std::shared_mutex > rlock(g_routes_mutex);
+        for (const auto& [pfx, rt] : g_gateway_routes) {
+            for (const auto& tab : rt.admin_tabs) {
+                keyed.emplace_back(
+                    rt.app_id + ":" + pfx,
+                    CTS::SDUI::DynamicAdminTabSpec{rt.app_id, tab}
+                );
+            }
+        }
+    }
+    std::sort(keyed.begin(), keyed.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+
+    std::vector< CTS::SDUI::DynamicAdminTabSpec > out;
+    out.reserve(keyed.size());
+    for (auto& item : keyed) {
+        out.push_back(std::move(item.second));
+    }
+    return out;
+}
+
 // Thread-safe prefix lookup (copies RouteTarget value so no lock is held during HTTP I/O)
 bool match_active_gateway_route(std::string_view req_path, RouteTarget& out_target) {
     std::shared_lock< std::shared_mutex > rlock(g_routes_mutex);
@@ -199,7 +249,7 @@ bool match_active_gateway_route(std::string_view req_path, RouteTarget& out_targ
     return found;
 }
 
-// Snapshot all active routes (used by federated /entitlements endpoints)
+// Snapshot all active routes (used by federated /entitlements and /sdui/layouts endpoints)
 std::vector< RouteTarget > snapshot_all_active_routes() {
     std::shared_lock< std::shared_mutex > rlock(g_routes_mutex);
     std::vector< RouteTarget > list;
@@ -222,7 +272,9 @@ std::vector< CTS::Plugin::ActiveAppRouteDoc > snapshot_active_app_docs() {
             rt.managed_apps,
             rt.mobile_web_allowed,
             rt.mobile_web_methods,
-            rt.mobile_web_prefixes
+            rt.mobile_web_prefixes,
+            rt.admin_tabs.size(),
+            rt.layout_api_prefix
         });
     }
     return docs;
@@ -243,12 +295,13 @@ void initialise_gateway_routes_on_boot() {
             if (config.contains("routes") && config["routes"].is_array()) {
                 for (const auto& route : config["routes"]) {
                     RouteTarget rt;
-                    rt.app_id              = route.value("app_id", "");
-                    rt.prefix              = route.value("prefix", "");
-                    rt.host                = route.value("upstream_host", "");
-                    rt.port                = route.value("upstream_port", 0);
-                    rt.health_endpoint     = route.value("health_endpoint", "/health");
-                    rt.mobile_web_allowed  = route.value("mobile_web_allowed", false);
+                    rt.app_id             = route.value("app_id", "");
+                    rt.prefix             = route.value("prefix", "");
+                    rt.host               = route.value("upstream_host", "");
+                    rt.port               = route.value("upstream_port", 0);
+                    rt.health_endpoint    = route.value("health_endpoint", "/health");
+                    rt.mobile_web_allowed = route.value("mobile_web_allowed", false);
+                    rt.layout_api_prefix  = route.value("layout_api_prefix", "");
 
                     if (!CTS::Validate::is_valid_app_id(rt.app_id) ||
                         !CTS::Validate::is_valid_route_prefix(rt.prefix) ||
@@ -256,6 +309,13 @@ void initialise_gateway_routes_on_boot() {
                         !(CTS::Validate::is_valid_ipv4(rt.host) || CTS::Validate::is_valid_machine_name(rt.host)) ||
                         rt.port < 1 || rt.port > 65535) {
                         continue;
+                    }
+
+                    if (!rt.layout_api_prefix.empty() &&
+                        (!CTS::Validate::is_valid_route_prefix(rt.layout_api_prefix) ||
+                         is_reserved_engine_prefix(rt.layout_api_prefix) ||
+                         !rt.layout_api_prefix.starts_with(rt.prefix))) {
+                        rt.layout_api_prefix.clear();
                     }
 
                     if (route.contains("managed_apps") && route["managed_apps"].is_array()) {
@@ -271,6 +331,16 @@ void initialise_gateway_routes_on_boot() {
                     if (route.contains("mobile_web_prefixes") && route["mobile_web_prefixes"].is_array()) {
                         for (const auto& p : route["mobile_web_prefixes"]) {
                             if (p.is_string()) rt.mobile_web_prefixes.push_back(p.get< std::string >());
+                        }
+                    }
+                    if (route.contains("admin_tabs") && route["admin_tabs"].is_array()) {
+                        for (const auto& tab : route["admin_tabs"]) {
+                            std::string tab_err;
+                            if (tab.is_object() && tab.value("type", "") == "TabPanel" &&
+                                CTS::SDUI::validate_sdui_component_node(tab, tab_err) &&
+                                rt.admin_tabs.size() < 8U) {
+                                rt.admin_tabs.push_back(tab);
+                            }
                         }
                     }
 
@@ -304,6 +374,202 @@ nlohmann::json handle_app_registry_packet(const std::string& raw_payload) {
     }
 
     const std::string op     = req.value("op", "");
+
+    // ==========================================================================
+    // [LANDMARK START: SECTION_2_STUDIO_LAYOUT_IPC_BUS]
+    // Zero-mount AF_UNIX layout broker for standalone WYSIWYG SDUI Layout Studio.
+    // Verifies live Desktop Root Administrator RAM session before serving or
+    // mutating any engine (sdui_apps.d/) or upstream app (layout_api_prefix) JSON.
+    // ==========================================================================
+    if (op == "studio_list_layouts" || op == "studio_read_layout" || op == "studio_save_layout") {
+        const std::string auth_hdr = req.value("auth_header", "");
+        const std::string actor    = req.value("actor", "");
+
+        if (!auth_hdr.starts_with("Bearer ") || auth_hdr.size() != 71 ||
+            !CTS::Validate::is_valid_username(actor)) {
+            return {{"status", "error"}, {"error", "Missing or malformed Bearer session credentials on Studio IPC"}};
+        }
+        const std::string token = auth_hdr.substr(7);
+        if (!CTS::Validate::is_valid_sha256_hex(token)) {
+            return {{"status", "error"}, {"error", "Bearer token failed CWE-20 SHA-256 hex check"}};
+        }
+
+        SessionData verified_sess{};
+        {
+            std::lock_guard< std::mutex > slock(g_session_mutex);
+            const auto sit = g_active_sessions.find(token);
+            const auto now = std::chrono::steady_clock::now();
+            if (sit == g_active_sessions.end() ||
+                now > sit->second.idle_expiry ||
+                now > sit->second.hard_expiry ||
+                sit->second.username != actor ||
+                !sit->second.is_root_infrastructure_admin() ||
+                sit->second.device_type == "mobile_web") {
+                return {{"status", "error"}, {"error", "Active Desktop Root Administrator session required"}};
+            }
+            verified_sess = sit->second;
+        }
+
+        const auto make_upstream_headers = [&]() -> httplib::Headers {
+            return {
+                {"Authorization",      auth_hdr},
+                {"Content-Type",       "application/json"},
+                {"X-CTS-User",         verified_sess.username},
+                {"X-CTS-User-Id",      verified_sess.user_id},
+                {"X-CTS-Role",         verified_sess.role},
+                {"X-CTS-Tenancy-Id",   verified_sess.tenancy_id},
+                {"X-CTS-Tenancy-Tier", verified_sess.tenancy_tier},
+                {"X-CTS-Server-Owner", verified_sess.is_server_owner ? "true" : "false"},
+                {"X-CTS-Device-Type",  verified_sess.device_type}
+            };
+        };
+
+        if (op == "studio_list_layouts") {
+            std::string eng_raw;
+            nlohmann::json engine_manifests = nlohmann::json::array();
+            if (CTS::SDUI::list_sdui_app_manifests_json(eng_raw)) {
+                const auto parsed = nlohmann::json::parse(eng_raw, nullptr, false);
+                if (parsed.is_object() && parsed.contains("manifests") && parsed["manifests"].is_array()) {
+                    engine_manifests = parsed["manifests"];
+                }
+            }
+
+            nlohmann::json app_catalogues = nlohmann::json::array();
+            for (const auto& rt : snapshot_all_active_routes()) {
+                if (rt.layout_api_prefix.empty()) {
+                    continue;
+                }
+                httplib::Client cli(rt.host, rt.port);
+                cli.set_connection_timeout(2, 0);
+                cli.set_read_timeout(4, 0);
+                auto pr = cli.Get(rt.layout_api_prefix, make_upstream_headers());
+                if (pr && pr->status == 200) {
+                    const auto cat_json = nlohmann::json::parse(pr->body, nullptr, false);
+                    if (cat_json.is_object()) {
+                        app_catalogues.push_back({
+                            {"app_id",            rt.app_id},
+                            {"layout_api_prefix", rt.layout_api_prefix},
+                            {"catalogue",         cat_json}
+                        });
+                    }
+                }
+            }
+
+            nlohmann::json cat_schema = nlohmann::json::parse(
+                CTS::SDUI::get_component_catalogue_schema_json(), nullptr, false);
+
+            return {
+                {"status",           "ok"},
+                {"engine_manifests", engine_manifests},
+                {"app_catalogues",   app_catalogues},
+                {"primitive_schema", cat_schema.is_object() ? cat_schema : nlohmann::json::object()}
+            };
+        }
+
+        const std::string provider  = req.value("provider", "");
+        const std::string target_id = req.value("layout_id", "");
+        if (!CTS::Validate::is_valid_app_id(target_id)) {
+            return {{"status", "error"}, {"error", "Invalid layout_id format"}};
+        }
+
+        if (provider == "engine") {
+            if (op == "studio_read_layout") {
+                std::string doc_raw;
+                std::string err;
+                if (!CTS::SDUI::read_sdui_app_manifest_json(target_id, doc_raw, err)) {
+                    return {{"status", "error"}, {"error", err}};
+                }
+                const auto parsed = nlohmann::json::parse(doc_raw, nullptr, false);
+                if (!parsed.is_object()) {
+                    return {{"status", "error"}, {"error", "Engine manifest JSON corrupted"}};
+                }
+                return {{"status", "ok"}, {"document", parsed}};
+            }
+
+            if (!req.contains("document") || !req["document"].is_object()) {
+                return {{"status", "error"}, {"error", "Missing layout JSON document"}};
+            }
+            const bool allow_override = req.value("allow_engine_override", true);
+            std::string err;
+            if (!CTS::SDUI::save_sdui_app_manifest_atomic(
+                    target_id, req["document"].dump(), allow_override, err)) {
+                return {{"status", "error"}, {"error", err}};
+            }
+            CTS::DB::append_security_audit_log(
+                "SDUI_LAYOUT_UPDATED", verified_sess.username, verified_sess.bound_cert_sha256,
+                "/api/v1/sdui/layouts/" + target_id, "",
+                "Updated engine SDUI manifest '" + target_id + "' via SDUI Layout Studio",
+                verified_sess.tenancy_id
+            );
+            g_global_state_version.fetch_add(1);
+            return {{"status", "ok"}};
+        }
+
+        if (provider == "app") {
+            const std::string target_app = req.value("app_id", "");
+            const std::string scope      = req.value("scope", "");
+            if (!CTS::Validate::is_valid_app_id(target_app) || !CTS::Validate::is_valid_app_id(scope)) {
+                return {{"status", "error"}, {"error", "Invalid app_id or scope identifier"}};
+            }
+
+            RouteTarget matched{};
+            bool found = false;
+            for (const auto& rt : snapshot_all_active_routes()) {
+                if (rt.app_id == target_app && !rt.layout_api_prefix.empty()) {
+                    matched = rt;
+                    found   = true;
+                    break;
+                }
+            }
+            if (!found) {
+                return {{"status", "error"}, {"error", "Target app container is offline or exposes no layout_api_prefix"}};
+            }
+
+            httplib::Client cli(matched.host, matched.port);
+            cli.set_connection_timeout(3, 0);
+            cli.set_read_timeout(8, 0);
+            const std::string upstream_uri = matched.layout_api_prefix + "/" + scope + "/" + target_id;
+
+            if (op == "studio_read_layout") {
+                auto pr = cli.Get(upstream_uri, make_upstream_headers());
+                if (!pr) {
+                    return {{"status", "error"}, {"error", "Upstream app container unreachable"}};
+                }
+                const auto parsed = nlohmann::json::parse(pr->body, nullptr, false);
+                if (pr->status != 200 || !parsed.is_object()) {
+                    return {{"status", "error"}, {"error", parsed.is_object() ? parsed.value("error", "Read rejected") : "Read failed"}};
+                }
+                return {{"status", "ok"}, {"document", parsed}};
+            }
+
+            if (!req.contains("document") || !req["document"].is_object()) {
+                return {{"status", "error"}, {"error", "Missing layout JSON document"}};
+            }
+            auto pr = cli.Put(upstream_uri, make_upstream_headers(), req["document"].dump(), "application/json");
+            if (!pr) {
+                return {{"status", "error"}, {"error", "Upstream app container unreachable during save"}};
+            }
+            const auto parsed = nlohmann::json::parse(pr->body, nullptr, false);
+            if (pr->status != 200) {
+                return {{"status", "error"}, {"error", parsed.is_object() ? parsed.value("error", "Save rejected") : "Save failed"}};
+            }
+
+            CTS::DB::append_security_audit_log(
+                "SDUI_APP_LAYOUT_UPDATED", verified_sess.username, verified_sess.bound_cert_sha256,
+                upstream_uri, "",
+                "Published modular SDUI layout '" + target_app + "/" + scope + "/" + target_id + "' via SDUI Layout Studio",
+                verified_sess.tenancy_id
+            );
+            g_global_state_version.fetch_add(1);
+            return {{"status", "ok"}, {"upstream", parsed}};
+        }
+
+        return {{"status", "error"}, {"error", "Unsupported Studio layout provider"}};
+    }
+    // ==========================================================================
+    // [LANDMARK END: SECTION_2_STUDIO_LAYOUT_IPC_BUS]
+    // ==========================================================================
+
     const std::string app_id = req.value("app_id", "");
 
     if (!CTS::Validate::is_valid_app_id(app_id) || app_id == "admin_identity") {
@@ -327,6 +593,7 @@ nlohmann::json handle_app_registry_packet(const std::string& raw_payload) {
             }
         }
         if (removed) {
+            CTS::SDUI::sync_generated_admin_manifest_to_disk(snapshot_dynamic_admin_tabs());
             g_global_state_version.fetch_add(1);
             CTS_LOG_INFO("CTS-REGISTRY", "App container deregistered cleanly: " + app_id);
         }
@@ -344,6 +611,7 @@ nlohmann::json handle_app_registry_packet(const std::string& raw_payload) {
     rt.port               = req.value("upstream_port", 0);
     rt.health_endpoint    = req.value("health_endpoint", "/health");
     rt.mobile_web_allowed = req.value("mobile_web_allowed", false);
+    rt.layout_api_prefix  = req.value("layout_api_prefix", "");
 
     if (!CTS::Validate::is_valid_route_prefix(rt.prefix) || is_reserved_engine_prefix(rt.prefix)) {
         return {{"status", "error"}, {"error", "Invalid or reserved gateway route prefix"}};
@@ -355,6 +623,12 @@ nlohmann::json handle_app_registry_packet(const std::string& raw_payload) {
     if (rt.health_endpoint.empty() || rt.health_endpoint[0] != '/' ||
         rt.health_endpoint.find("..") != std::string::npos) {
         return {{"status", "error"}, {"error", "Invalid relative health_endpoint"}};
+    }
+    if (!rt.layout_api_prefix.empty() &&
+        (!CTS::Validate::is_valid_route_prefix(rt.layout_api_prefix) ||
+         is_reserved_engine_prefix(rt.layout_api_prefix) ||
+         !rt.layout_api_prefix.starts_with(rt.prefix))) {
+        return {{"status", "error"}, {"error", "layout_api_prefix must reside within the app's registered prefix"}};
     }
 
     if (req.contains("managed_apps") && req["managed_apps"].is_array()) {
@@ -381,6 +655,21 @@ nlohmann::json handle_app_registry_packet(const std::string& raw_payload) {
         }
     }
 
+    // Optional: Validate dynamic RBAC / administration TabPanels to graft into Control Panel
+    if (req.contains("admin_tabs")) {
+        if (!req["admin_tabs"].is_array() || req["admin_tabs"].size() > 8U) {
+            return {{"status", "error"}, {"error", "admin_tabs must be an array of at most 8 TabPanel objects"}};
+        }
+        for (const auto& tab : req["admin_tabs"]) {
+            std::string tab_err;
+            if (!tab.is_object() || tab.value("type", "") != "TabPanel" ||
+                !CTS::SDUI::validate_sdui_component_node(tab, tab_err)) {
+                return {{"status", "error"}, {"error", "admin_tabs TabPanel rejected: " + tab_err}};
+            }
+            rt.admin_tabs.push_back(tab);
+        }
+    }
+
     // Optional: Atomically validate and persist the app's auto-generated SDUI manifest
     if (req.contains("sdui_manifest") && req["sdui_manifest"].is_object()) {
         std::string sdui_err;
@@ -391,12 +680,10 @@ nlohmann::json handle_app_registry_packet(const std::string& raw_payload) {
 
     {
         std::unique_lock< std::shared_mutex > wlock(g_routes_mutex);
-        // Reject prefix hijack if a DIFFERENT active app_id already owns this prefix
         auto existing = g_gateway_routes.find(rt.prefix);
         if (existing != g_gateway_routes.end() && existing->second.app_id != app_id) {
             return {{"status", "error"}, {"error", "Route prefix already owned by active app '" + existing->second.app_id + "'"}};
         }
-        // Purge any previous prefix registered by this same app_id
         for (auto it = g_gateway_routes.begin(); it != g_gateway_routes.end();) {
             if (it->second.app_id == app_id && it->first != rt.prefix) {
                 it = g_gateway_routes.erase(it);
@@ -408,9 +695,11 @@ nlohmann::json handle_app_registry_packet(const std::string& raw_payload) {
         persist_active_gateway_routes_locked();
     }
 
+    CTS::SDUI::sync_generated_admin_manifest_to_disk(snapshot_dynamic_admin_tabs());
     g_global_state_version.fetch_add(1);
     CTS_LOG_INFO("CTS-REGISTRY", "Registered active app container '" + app_id + "' -> " +
-                                 rt.prefix + " (" + rt.host + ":" + std::to_string(rt.port) + ")");
+                                 rt.prefix + " (" + rt.host + ":" + std::to_string(rt.port) +
+                                 ", grafted_admin_tabs=" + std::to_string(rt.admin_tabs.size()) + ")");
     return {{"status", "ok"}, {"app_id", app_id}, {"prefix", rt.prefix}};
 }
 
@@ -454,12 +743,13 @@ void run_app_registry_socket_server(std::stop_token stop_tok) {
         return;
     }
 
-    // 1-second accept timeout so stop_tok is checked cleanly on shutdown
     struct timeval tv{};
     tv.tv_sec = 1;
     ::setsockopt(listen_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
+    // [LANDMARK START: SECTION_2_CONCURRENT_APP_REGISTRY_ACCEPT_LOOP]
     CTS_LOG_INFO("CTS-REGISTRY", "App Container Registration Socket active at " + sock_path);
+    std::atomic< int > active_ipc_workers{0};
 
     while (!stop_tok.stop_requested()) {
         int cfd = ::accept4(listen_fd, nullptr, nullptr, SOCK_CLOEXEC);
@@ -471,38 +761,59 @@ void run_app_registry_socket_server(std::stop_token stop_tok) {
             continue;
         }
 
-        struct timeval ctv{};
-        ctv.tv_sec = 5;
-        ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &ctv, sizeof(ctv));
-        ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &ctv, sizeof(ctv));
-
-        std::string payload;
-        std::array< char, 4096 > buf{};
-        while (payload.size() < 1024 * 1024) {
-            ssize_t n = ::read(cfd, buf.data(), buf.size());
-            if (n <= 0) break;
-            payload.append(buf.data(), static_cast< std::size_t >(n));
-            if (payload.find('\n') != std::string::npos) break;
+        if (active_ipc_workers.load() >= 16) {
+            const std::string busy_msg = "{\"status\":\"error\",\"error\":\"IPC registry busy\"}\n";
+            (void)::write(cfd, busy_msg.data(), busy_msg.size());
+            ::close(cfd);
+            continue;
         }
 
-        const std::string reply = handle_app_registry_packet(payload).dump() + "\n";
-        std::size_t sent = 0;
-        while (sent < reply.size()) {
-            const ssize_t wn = ::write(cfd, reply.data() + sent, reply.size() - sent);
-            if (wn < 0) {
-                if (errno == EINTR) {
-                    continue;
+        active_ipc_workers.fetch_add(1);
+        std::thread([cfd, &active_ipc_workers]() {
+            struct WorkerGuard {
+                int fd;
+                std::atomic< int >& counter;
+                ~WorkerGuard() {
+                    ::close(fd);
+                    counter.fetch_sub(1);
                 }
-                CTS_LOG_ERROR("CTS-REGISTRY", std::string("write(APP_REGISTRY_SOCKET) failed: ") + std::strerror(errno));
-                break;
+            } guard{cfd, active_ipc_workers};
+
+            struct timeval ctv{};
+            ctv.tv_sec = 8;
+            ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &ctv, sizeof(ctv));
+            ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &ctv, sizeof(ctv));
+
+            std::string payload;
+            std::array< char, 4096 > buf{};
+            while (payload.size() < 2 * 1024 * 1024) {
+                ssize_t n = ::read(cfd, buf.data(), buf.size());
+                if (n <= 0) break;
+                payload.append(buf.data(), static_cast< std::size_t >(n));
+                if (payload.find('\n') != std::string::npos) break;
             }
-            sent += static_cast< std::size_t >(wn);
-        }
-        ::close(cfd);
+
+            const std::string reply = handle_app_registry_packet(payload).dump() + "\n";
+            std::size_t sent = 0;
+            while (sent < reply.size()) {
+                const ssize_t wn = ::write(cfd, reply.data() + sent, reply.size() - sent);
+                if (wn < 0) {
+                    if (errno == EINTR) continue;
+                    CTS_LOG_ERROR("CTS-REGISTRY", std::string("write(APP_REGISTRY_SOCKET) failed: ") + std::strerror(errno));
+                    break;
+                }
+                sent += static_cast< std::size_t >(wn);
+            }
+        }).detach();
+    }
+
+    while (active_ipc_workers.load() > 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
     }
 
     ::close(listen_fd);
     ::unlink(sock_path.c_str());
+    // [LANDMARK END: SECTION_2_CONCURRENT_APP_REGISTRY_ACCEPT_LOOP]
 }
 
 // Background thread 2: Periodic Liveness Sweep (Evicts stopped/crashed app containers)
@@ -543,15 +854,17 @@ void run_app_liveness_monitor(std::stop_token stop_tok) {
             }
 
             if (evicted) {
+                CTS::SDUI::sync_generated_admin_manifest_to_disk(snapshot_dynamic_admin_tabs());
                 g_global_state_version.fetch_add(1);
                 CTS::DB::append_security_audit_log("APP_CONTAINER_EVICTED", "SYSTEM_MONITOR", "",
                                                    rt.prefix, "", "Evicted unresponsive app container '" +
-                                                   rt.app_id + "' from gateway_routes.json");
+                                                   rt.app_id + "' from gateway_routes.json", "root");
                 CTS_LOG_WARN("CTS-REGISTRY", "Evicted dead container '" + rt.app_id + "' from active routes.");
             }
         }
     }
 }
+// [LANDMARK END: SECTION_1_AND_2_MULTITENANT_STATE_AND_APP_REGISTRY]
 
 // ==============================================================================
 // SECTION 3: POSIX ANCHORED FILE I/O HELPERS (CWE-61 O_NOFOLLOW | O_CLOEXEC)
@@ -745,6 +1058,19 @@ void purge_sessions_for_device(std::string_view device_id) {
         }
     }
 }
+
+// [LANDMARK START: SECTION_4_PURGE_SESSIONS_FOR_TENANCY]
+void purge_sessions_for_tenancy(std::string_view tenancy_id) {
+    std::lock_guard< std::mutex > lock(g_session_mutex);
+    for (auto it = g_active_sessions.begin(); it != g_active_sessions.end();) {
+        if (it->second.tenancy_id == tenancy_id || it->second.parent_tenancy_id == tenancy_id) {
+            it = g_active_sessions.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+// [LANDMARK END: SECTION_4_PURGE_SESSIONS_FOR_TENANCY]
 
 std::string url_encode_component(std::string_view sv) {
     std::ostringstream oss;
@@ -1038,8 +1364,9 @@ int main() {
     // 5. Synchronise WireGuard peers with cts_wg_guardian on boot
     CTS::DB::sync_wireguard_conf();
 
-    // 6. Load Layer-7 Traffic Cop routes
+    // 6. Load Layer-7 Traffic Cop routes & regenerate Control Panel manifest from C++ source
     initialise_gateway_routes_on_boot();
+    CTS::SDUI::sync_generated_admin_manifest_to_disk(snapshot_dynamic_admin_tabs());
 
     // 7. Determine OOBE Bootstrap state
     if (initial_user_count == 0) {
@@ -1420,6 +1747,7 @@ int main() {
     });
 
     // ==========================================================================
+    // [LANDMARK START: SECTION_PLANE_B_MULTITENANT_MTLS_GATEWAY]
     // PLANE B: WIREGUARD-ONLY MUTUAL TLS 1.3 GATEWAY (MTLS_PORT)
     // ==========================================================================
     httplib::SSLServer mtls_svr(
@@ -1439,8 +1767,7 @@ int main() {
     });
 
     // --------------------------------------------------------------------------
-    // PRE-ROUTING ZERO-TRUST CHOKELOCK: mTLS + DUAL-TTL + WARRANT + ANTI-SCRAPE
-    // Cel-Tech-Serv Pty Ltd - CTS Zero Trust Engine (AGPL-3.0-or-later)
+    // PRE-ROUTING ZERO-TRUST CHOKELOCK: mTLS + DUAL-TTL + READ-ONLY WARRANT + ANTI-SCRAPE
     // --------------------------------------------------------------------------
     auto reject_pre_routing = [](const httplib::Request& req,
                                  httplib::Response& res,
@@ -1477,7 +1804,6 @@ int main() {
              req.path == "/api/v1/discovery" &&
              req.method == "GET");
 
-        // Routes permitted over verified mTLS prior to Bearer token issuance
         if (is_handover_route ||
             is_mtls_discovery ||
             (req.path == "/portal" && req.method == "GET") ||
@@ -1487,7 +1813,6 @@ int main() {
             return httplib::Server::HandlerResponse::Unhandled;
         }
 
-        // Extract and validate Channel-Bound Dual-TTL Bearer Token
         std::string token;
         if (!extract_bearer_token(req, token)) {
             return reject_pre_routing(req, res, 401,
@@ -1506,10 +1831,12 @@ int main() {
 
             if (it->second.bound_cert_sha256.size() != cert_sha256.size() ||
                 sodium_memcmp(it->second.bound_cert_sha256.data(), cert_sha256.data(), cert_sha256.size()) != 0) {
-                const std::string hijacked_user = it->second.username;
+                const std::string hijacked_user    = it->second.username;
+                const std::string hijacked_tenancy = it->second.tenancy_id;
                 g_active_sessions.erase(it);
                 CTS::DB::append_security_audit_log("CHANNEL_BINDING_VIOLATION", hijacked_user, cert_sha256, req.path, "",
-                                                   "Bearer token presented from mismatched mTLS certificate; session destroyed");
+                                                   "Bearer token presented from mismatched mTLS certificate; session destroyed",
+                                                   hijacked_tenancy);
                 return reject_pre_routing(req, res, 403,
                                           "{\"error\":\"Cryptographic channel-binding violation.\"}");
             }
@@ -1542,14 +1869,39 @@ int main() {
 
         res.set_header("X-CTS-TTL-Remaining", std::to_string(remaining_ttl_sec));
 
-        std::string warrant_ref;
-        const bool warrant_exempt = CTS::DB::check_active_warrant(session_snapshot.username, req.path, warrant_ref);
-        if (warrant_exempt) {
-            CTS::DB::append_security_audit_log("WARRANT_PIPELINE_ACCESS", session_snapshot.username,
-                                               cert_sha256, req.path, warrant_ref,
-                                               "Authorised request under active scoped Warrant");
+        // Forensic Digital Warrant Check (Strictly Read-Only GET Enforcement)
+        CTS::DB::ActiveWarrantContext warrant_ctx{};
+        const bool has_warrant = CTS::DB::check_active_warrant_context(
+            session_snapshot.username, req.path, warrant_ctx
+        );
+        if (has_warrant) {
+            if (req.method != "GET" && req.path != "/api/v1/auth/logout") {
+                CTS::DB::append_security_audit_log(
+                    "WARRANT_MUTATION_BLOCKED",
+                    session_snapshot.username,
+                    cert_sha256,
+                    req.path,
+                    warrant_ctx.warrant_reference,
+                    "Blocked non-GET HTTP method (" + req.method + ") on active forensic Digital Warrant",
+                    "root"
+                );
+                return reject_pre_routing(req, res, 403,
+                                          "{\"error\":\"Forensic Digital Warrant extraction is strictly read-only (GET only).\"}");
+            }
+
+            CTS::DB::append_security_audit_log(
+                "WARRANT_PIPELINE_ACCESS",
+                session_snapshot.username,
+                cert_sha256,
+                req.path,
+                warrant_ctx.warrant_reference,
+                "Authorised GET extraction on subject_tenancy='" + warrant_ctx.subject_tenancy_id +
+                "' scope='" + warrant_ctx.subject_resource_scope + "'",
+                "root"
+            );
         }
 
+        const bool warrant_exempt = has_warrant && (req.method == "GET");
         const auto verdict = CTS::AntiScrape::inspect_request(
             session_snapshot.username, session_snapshot.device_type, req.path, warrant_exempt
         );
@@ -1566,14 +1918,15 @@ int main() {
         return httplib::Server::HandlerResponse::Unhandled;
     });
 
-    // Post-routing egress volume accounting for native /api/v1/* endpoints
+    // Post-routing egress volume accounting
     mtls_svr.set_post_routing_handler([](const httplib::Request& req, httplib::Response& res) {
         SessionData sess{};
         if (!lookup_active_session(req, sess) || res.body.empty()) {
             return;
         }
-        std::string warrant_ref;
-        const bool exempt = CTS::DB::check_active_warrant(sess.username, req.path, warrant_ref);
+        CTS::DB::ActiveWarrantContext warrant_ctx{};
+        const bool exempt = (req.method == "GET") &&
+                            CTS::DB::check_active_warrant_context(sess.username, req.path, warrant_ctx);
         const auto ev = CTS::AntiScrape::record_egress_bytes(sess.username, sess.device_type, res.body.size(), exempt);
         if (!ev.allowed) {
             purge_sessions_for_user(sess.username);
@@ -1658,7 +2011,7 @@ int main() {
     });
 
     // --------------------------------------------------------------------------
-    // AUTHENTICATION, DUAL-TTL LOGIN, LOGOUT & PASSWORD RESET
+    // AUTHENTICATION, MULTI-TENANT DUAL-TTL LOGIN, LOGOUT & PASSWORD RESET
     // --------------------------------------------------------------------------
     mtls_svr.Post("/api/v1/auth/login", [&cfg](const httplib::Request& req, httplib::Response& res) {
         std::string cert_sha256;
@@ -1699,6 +2052,10 @@ int main() {
                     auth.user_id,
                     auth.username,
                     auth.role,
+                    auth.tenancy_id,
+                    auth.parent_tenancy_id,
+                    auth.tenancy_tier,
+                    auth.is_server_owner,
                     peer.device_id,
                     peer.device_type,
                     cert_sha256,
@@ -1712,6 +2069,10 @@ int main() {
                 {"user_id",              auth.user_id},
                 {"user",                 auth.username},
                 {"role",                 auth.role},
+                {"tenancy_id",           auth.tenancy_id},
+                {"parent_tenancy_id",    auth.parent_tenancy_id},
+                {"tenancy_tier",         auth.tenancy_tier},
+                {"is_server_owner",      auth.is_server_owner},
                 {"device_type",          peer.device_type},
                 {"idle_ttl_seconds",     idle_sec},
                 {"max_ttl_seconds",      max_sec},
@@ -1744,7 +2105,6 @@ int main() {
                 EmailClient::send_password_reset(email, full_name, token);
             }
             sodium_memzero(token.data(), token.size());
-            // Uniform response prevents account enumeration
             res.set_content("{\"status\":\"dispatched_if_valid\"}", "application/json");
         } catch (const std::exception&) {
             res.status = 400;
@@ -1775,7 +2135,7 @@ int main() {
     });
 
     // --------------------------------------------------------------------------
-    // STATE POLLING & SERVER-DRIVEN UI (SDUI) WORKSPACE ENDPOINTS
+    // STATE POLLING, SDUI WORKSPACE & NETWORK-ISOLATED WYSIWYG STUDIO ENDPOINTS
     // --------------------------------------------------------------------------
     mtls_svr.Get("/api/v1/state", [](const httplib::Request&, httplib::Response& res) {
         res.set_content(nlohmann::json({{"state_version", g_global_state_version.load()}}).dump(), "application/json");
@@ -1789,15 +2149,19 @@ int main() {
             return;
         }
 
-        // Snapshot which app containers are currently alive and registered
         const std::unordered_set< std::string > active_apps = snapshot_active_app_ids();
+        const std::vector< CTS::SDUI::DynamicAdminTabSpec > admin_tabs = snapshot_dynamic_admin_tabs();
+
         CTS_DEBUG_TRACE("CTS-SDUI", "Building SDUI dashboard for user=" + sess.username +
                                     " role=" + sess.role +
+                                    " tenancy=" + sess.tenancy_id +
                                     " device_type=" + sess.device_type +
-                                    " active_registered_apps=" + std::to_string(active_apps.size()));
+                                    " active_apps=" + std::to_string(active_apps.size()) +
+                                    " dynamic_admin_tabs=" + std::to_string(admin_tabs.size()));
 
         std::string payload;
-        if (!CTS::SDUI::build_filtered_dashboard_json(sess.role, sess.device_type, active_apps, payload)) {
+        if (!CTS::SDUI::build_filtered_dashboard_json(
+                sess.to_identity_scope(), sess.device_type, active_apps, admin_tabs, payload)) {
             res.status = 500;
             res.set_content("{\"error\":\"Failed loading SDUI workspace.\"}", "application/json");
             return;
@@ -1807,19 +2171,67 @@ int main() {
 
     mtls_svr.Get("/api/v1/sdui/catalogue", [](const httplib::Request& req, httplib::Response& res) {
         SessionData sess{};
-        if (!lookup_active_session(req, sess) || (sess.role != "Administrator" && sess.role != "Operator")) {
+        if (!lookup_active_session(req, sess) ||
+            (sess.role != "Administrator" && sess.role != "TenantAdmin" && sess.role != "Operator")) {
             res.status = 403;
-            res.set_content("{\"error\":\"Administrator or Operator role required.\"}", "application/json");
+            res.set_content("{\"error\":\"Administrator, TenantAdmin, or Operator role required.\"}", "application/json");
             return;
         }
         res.set_content(CTS::SDUI::get_component_catalogue_schema_json(), "application/json");
     });
 
+    mtls_svr.Get("/api/v1/sdui/layouts", [](const httplib::Request& req, httplib::Response& res) {
+        SessionData sess{};
+        if (!lookup_active_session(req, sess) || !sess.is_root_infrastructure_admin() || sess.device_type == "mobile_web") {
+            res.status = 403;
+            res.set_content("{\"error\":\"Desktop Root Administrator session required.\"}", "application/json");
+            return;
+        }
+        std::string manifests_raw;
+        if (!CTS::SDUI::list_sdui_app_manifests_json(manifests_raw)) {
+            res.status = 500;
+            res.set_content("{\"error\":\"Failed reading engine SDUI manifests.\"}", "application/json");
+            return;
+        }
+        nlohmann::json out = nlohmann::json::parse(manifests_raw, nullptr, false);
+        if (!out.is_object()) {
+            out = nlohmann::json::object();
+        }
+        out["app_layout_providers"] = nlohmann::json::array();
+        for (const auto& rt : snapshot_all_active_routes()) {
+            if (!rt.layout_api_prefix.empty()) {
+                out["app_layout_providers"].push_back({
+                    {"app_id",            rt.app_id},
+                    {"prefix",            rt.prefix},
+                    {"layout_api_prefix", rt.layout_api_prefix}
+                });
+            }
+        }
+        res.set_content(out.dump(), "application/json");
+    });
+
+    mtls_svr.Get(R"(/api/v1/sdui/layouts/([A-Za-z0-9_-]{2,64}))", [](const httplib::Request& req, httplib::Response& res) {
+        SessionData sess{};
+        if (!lookup_active_session(req, sess) || !sess.is_root_infrastructure_admin() || sess.device_type == "mobile_web") {
+            res.status = 403;
+            res.set_content("{\"error\":\"Desktop Root Administrator session required.\"}", "application/json");
+            return;
+        }
+        std::string manifest_json;
+        std::string err;
+        if (!CTS::SDUI::read_sdui_app_manifest_json(req.matches[1].str(), manifest_json, err)) {
+            res.status = 404;
+            res.set_content(nlohmann::json({{"error", err}}).dump(), "application/json");
+            return;
+        }
+        res.set_content(manifest_json, "application/json");
+    });
+
     mtls_svr.Put(R"(/api/v1/sdui/layouts/([A-Za-z0-9_-]{2,64}))", [](const httplib::Request& req, httplib::Response& res) {
         SessionData sess{};
-        if (!lookup_active_session(req, sess) || sess.role != "Administrator" || sess.device_type == "mobile_web") {
+        if (!lookup_active_session(req, sess) || !sess.is_root_infrastructure_admin() || sess.device_type == "mobile_web") {
             res.status = 403;
-            res.set_content("{\"error\":\"Desktop Administrator session required to modify SDUI layouts.\"}", "application/json");
+            res.set_content("{\"error\":\"Desktop Root Administrator session required to modify SDUI layouts.\"}", "application/json");
             return;
         }
         const std::string app_id = req.matches[1].str();
@@ -1832,38 +2244,240 @@ int main() {
             return;
         }
         CTS::DB::append_security_audit_log("SDUI_LAYOUT_UPDATED", sess.username, sess.bound_cert_sha256,
-                                           req.path, "", "Updated SDUI layout for app_id=" + app_id);
+                                           req.path, "", "Updated SDUI layout for app_id=" + app_id, sess.tenancy_id);
         g_global_state_version.fetch_add(1);
         res.set_content("{\"status\":\"success\"}", "application/json");
     });
 
     // --------------------------------------------------------------------------
-    // RBAC-ENFORCED IDENTITY & ACCESS MANAGEMENT (IAM)
+    // SOVEREIGN MULTI-TENANCY & ASSIGNABLE ROLE ROUTES
+    // --------------------------------------------------------------------------
+    mtls_svr.Get("/api/v1/tenancies", [](const httplib::Request& req, httplib::Response& res) {
+        SessionData sess{};
+        if (!lookup_active_session(req, sess) || (sess.role != "Administrator" && sess.role != "TenantAdmin")) {
+            res.status = 403;
+            res.set_content("{\"error\":\"Administrator or TenantAdmin clearance required.\"}", "application/json");
+            return;
+        }
+        res.set_content(CTS::DB::get_scoped_tenancies_json(sess.to_identity_scope()), "application/json");
+    });
+
+    mtls_svr.Get("/api/v1/tenancies/options", [](const httplib::Request& req, httplib::Response& res) {
+        SessionData sess{};
+        if (!lookup_active_session(req, sess) || (sess.role != "Administrator" && sess.role != "TenantAdmin")) {
+            res.status = 403;
+            return;
+        }
+        res.set_content(CTS::DB::get_provisionable_tenancy_options_json(sess.to_identity_scope()), "application/json");
+    });
+
+    mtls_svr.Get("/api/v1/roles/assignable", [](const httplib::Request& req, httplib::Response& res) {
+        SessionData sess{};
+        if (!lookup_active_session(req, sess) || (sess.role != "Administrator" && sess.role != "TenantAdmin")) {
+            res.status = 403;
+            return;
+        }
+        res.set_content(CTS::DB::get_assignable_role_options_json(sess.to_identity_scope()), "application/json");
+    });
+
+    mtls_svr.Post("/api/v1/tenancies", [](const httplib::Request& req, httplib::Response& res) {
+        SessionData sess{};
+        if (!lookup_active_session(req, sess) ||
+            (sess.role != "Administrator" && sess.role != "TenantAdmin") ||
+            sess.device_type == "mobile_web") {
+            res.status = 403;
+            res.set_content("{\"error\":\"Desktop Administrator or Firm Owner session required.\"}", "application/json");
+            return;
+        }
+        try {
+            const auto body = nlohmann::json::parse(req.body);
+            std::string err;
+            if (!CTS::DB::create_tenancy(
+                    sess.to_identity_scope(),
+                    body.value("tenancy_id", ""),
+                    body.value("display_name", ""),
+                    err)) {
+                res.status = 400;
+                res.set_content(nlohmann::json({{"error", err}}).dump(), "application/json");
+                return;
+            }
+            g_global_state_version.fetch_add(1);
+            res.set_content("{\"status\":\"success\"}", "application/json");
+        } catch (const std::exception&) {
+            res.status = 400;
+            res.set_content("{\"error\":\"Malformed tenancy payload.\"}", "application/json");
+        }
+    });
+
+    mtls_svr.Post("/api/v1/tenancies/provision-firm", [](const httplib::Request& req, httplib::Response& res) {
+        SessionData sess{};
+        if (!lookup_active_session(req, sess) || !sess.is_root_infrastructure_admin() || sess.device_type == "mobile_web") {
+            res.status = 403;
+            res.set_content("{\"error\":\"Desktop Root Server Owner session required to provision Firm Tenancies.\"}", "application/json");
+            return;
+        }
+        try {
+            const auto body = nlohmann::json::parse(req.body);
+            const std::string tenancy_id      = body.value("tenancy_id", "");
+            const std::string display_name    = body.value("display_name", "");
+            const std::string owner_username  = body.value("owner_username", "");
+            const std::string owner_full_name = body.value("owner_full_name", "");
+            const std::string owner_email     = body.value("owner_email", "");
+
+            std::string temp_pin = CTS::generate_six_digit_pin();
+            const auto prov = CTS::DB::create_firm_tenancy_with_owner_cai(
+                sess.to_identity_scope(),
+                tenancy_id,
+                display_name,
+                owner_username,
+                owner_full_name,
+                owner_email,
+                temp_pin
+            );
+
+            if (!prov.success) {
+                sodium_memzero(temp_pin.data(), temp_pin.size());
+                res.status = 400;
+                res.set_content(nlohmann::json({{"error", prov.error_message}}).dump(), "application/json");
+                return;
+            }
+
+            EmailClient::send_welcome_email(
+                owner_email, owner_username, owner_full_name, temp_pin,
+                prov.cai_token.encrypted_cai_payload_b64
+            );
+            sodium_memzero(temp_pin.data(), temp_pin.size());
+
+            g_global_state_version.fetch_add(1);
+            res.set_content("{\"status\":\"success\"}", "application/json");
+        } catch (const std::exception&) {
+            res.status = 400;
+            res.set_content("{\"error\":\"Malformed firm provisioning payload.\"}", "application/json");
+        }
+    });
+
+    // [LANDMARK START: SECTION_TENANCY_REISSUE_OWNER_CAI_ROUTE]
+    mtls_svr.Post(R"(/api/v1/tenancies/([A-Za-z0-9_-]{2,64})/reissue-owner-cai)", [](const httplib::Request& req, httplib::Response& res) {
+        SessionData sess{};
+        if (!lookup_active_session(req, sess) || !sess.is_root_infrastructure_admin() || sess.device_type == "mobile_web") {
+            res.status = 403;
+            res.set_content("{\"error\":\"Desktop Root Server Owner session required.\"}", "application/json");
+            return;
+        }
+
+        const std::string tid = req.matches[1].str();
+        std::string temp_pin = CTS::generate_six_digit_pin();
+
+        const auto reissued = CTS::DB::reissue_unclaimed_firm_owner_cai(
+            sess.to_identity_scope(), tid, temp_pin
+        );
+
+        if (!reissued.success) {
+            sodium_memzero(temp_pin.data(), temp_pin.size());
+            res.status = 400;
+            res.set_content(nlohmann::json({{"error", reissued.error_message}}).dump(), "application/json");
+            return;
+        }
+
+        const bool mail_ok = EmailClient::send_welcome_email(
+            reissued.owner_email,
+            reissued.owner_username,
+            reissued.owner_full_name,
+            temp_pin,
+            reissued.cai_token.encrypted_cai_payload_b64
+        );
+        sodium_memzero(temp_pin.data(), temp_pin.size());
+
+        if (!mail_ok) {
+            CTS_LOG_WARN("CTS-TENANCY", "Minted fresh .cai for tenancy '" + tid + "', but SMTP delivery reported failure.");
+        }
+
+        g_global_state_version.fetch_add(1);
+        res.set_content("{\"status\":\"success\",\"message\":\"Re-issued fresh .cai vault and unlock PIN to Firm Owner.\"}",
+                        "application/json");
+    });
+    // [LANDMARK END: SECTION_TENANCY_REISSUE_OWNER_CAI_ROUTE]
+
+    mtls_svr.Post(R"(/api/v1/tenancies/([A-Za-z0-9_-]{2,64})/toggle-status)", [&cfg](const httplib::Request& req, httplib::Response& res) {
+        SessionData sess{};
+        if (!lookup_active_session(req, sess) ||
+            (sess.role != "Administrator" && sess.role != "TenantAdmin") ||
+            sess.device_type == "mobile_web") {
+            res.status = 403;
+            res.set_content("{\"error\":\"Desktop Administrator or Firm Owner session required.\"}", "application/json");
+            return;
+        }
+        const std::string tid = req.matches[1].str();
+        try {
+            bool next_active = false;
+            bool explicit_flag = false;
+            if (!req.body.empty()) {
+                const auto body = nlohmann::json::parse(req.body, nullptr, false);
+                if (body.is_object() && body.contains("is_active") && body["is_active"].is_boolean()) {
+                    next_active   = body["is_active"].get< bool >();
+                    explicit_flag = true;
+                }
+            }
+            if (!explicit_flag) {
+                pqxx::connection conn(cfg.db_conn_string);
+                pqxx::nontransaction N(conn);
+                pqxx::result cur = N.exec_params("SELECT is_active FROM tenancies WHERE tenancy_id = $1", tid);
+                if (cur.empty()) {
+                    res.status = 404;
+                    res.set_content("{\"error\":\"Target tenancy not found.\"}", "application/json");
+                    return;
+                }
+                next_active = !cur[0][0].as< bool >();
+            }
+
+            std::string err;
+            if (!CTS::DB::toggle_tenancy_status(sess.to_identity_scope(), tid, next_active, err)) {
+                res.status = 400;
+                res.set_content(nlohmann::json({{"error", err}}).dump(), "application/json");
+                return;
+            }
+            if (!next_active) {
+                purge_sessions_for_tenancy(tid);
+            }
+            g_global_state_version.fetch_add(1);
+            res.set_content("{\"status\":\"success\"}", "application/json");
+        } catch (const std::exception&) {
+            res.status = 400;
+            res.set_content("{\"error\":\"Bad request.\"}", "application/json");
+        }
+    });
+
+    // --------------------------------------------------------------------------
+    // SCOPED RBAC IDENTITY & ACCESS MANAGEMENT (SERVER-OWNER BLINDNESS ENFORCED)
     // --------------------------------------------------------------------------
     mtls_svr.Get("/api/v1/users", [](const httplib::Request& req, httplib::Response& res) {
         SessionData sess{};
-        if (!lookup_active_session(req, sess) || (sess.role != "Administrator" && sess.role != "Auditor")) {
+        if (!lookup_active_session(req, sess) ||
+            (sess.role != "Administrator" && sess.role != "TenantAdmin" && sess.role != "Auditor")) {
             res.status = 403;
-            res.set_content("{\"error\":\"Forbidden: Administrator or Auditor role required.\"}", "application/json");
+            res.set_content("{\"error\":\"Forbidden: Administrator, TenantAdmin, or Auditor role required.\"}", "application/json");
             return;
         }
-        res.set_content(CTS::DB::get_all_users_json(), "application/json");
+        res.set_content(CTS::DB::get_scoped_users_json(sess.to_identity_scope()), "application/json");
     });
 
     mtls_svr.Post("/api/v1/users", [](const httplib::Request& req, httplib::Response& res) {
         SessionData sess{};
-        if (!lookup_active_session(req, sess) || sess.role != "Administrator" || sess.device_type == "mobile_web") {
+        if (!lookup_active_session(req, sess) ||
+            (sess.role != "Administrator" && sess.role != "TenantAdmin") ||
+            sess.device_type == "mobile_web") {
             res.status = 403;
-            res.set_content("{\"error\":\"Desktop Administrator session required.\"}", "application/json");
+            res.set_content("{\"error\":\"Desktop Administrator or TenantAdmin session required.\"}", "application/json");
             return;
         }
 
         try {
             const auto body = nlohmann::json::parse(req.body);
-            const std::string full_name = body.value("full_name", "");
-            const std::string email     = body.value("email_address", "");
-            const std::string username  = body.value("username", "");
-            const std::string role      = body.value("role", "User");
+            const std::string full_name      = body.value("full_name", "");
+            const std::string email          = body.value("email_address", "");
+            const std::string username       = body.value("username", "");
+            const std::string role           = body.value("role", "User");
+            const std::string target_tenancy = body.value("tenancy_id", sess.tenancy_id);
 
             if (!CTS::Validate::is_valid_email(email)) {
                 res.status = 400;
@@ -1871,9 +2485,11 @@ int main() {
                 return;
             }
 
+            const CTS::DB::CallerIdentityScope caller_scope = sess.to_identity_scope();
             std::string temp_pin = CTS::generate_six_digit_pin();
             const auto prov = CTS::DB::create_user_with_cai(
-                username, full_name, email, role, temp_pin, "desktop", false, sess.username
+                username, full_name, email, role, temp_pin, "desktop",
+                false, sess.username, target_tenancy, &caller_scope
             );
 
             if (!prov.success) {
@@ -1897,18 +2513,22 @@ int main() {
 
     mtls_svr.Put(R"(/api/v1/users/([0-9a-fA-F-]{36}))", [](const httplib::Request& req, httplib::Response& res) {
         SessionData sess{};
-        if (!lookup_active_session(req, sess) || sess.role != "Administrator" || sess.device_type == "mobile_web") {
+        if (!lookup_active_session(req, sess) ||
+            (sess.role != "Administrator" && sess.role != "TenantAdmin") ||
+            sess.device_type == "mobile_web") {
             res.status = 403;
-            res.set_content("{\"error\":\"Desktop Administrator session required.\"}", "application/json");
+            res.set_content("{\"error\":\"Desktop Administrator or TenantAdmin session required.\"}", "application/json");
             return;
         }
         const std::string uid = req.matches[1].str();
         try {
             const auto body = nlohmann::json::parse(req.body);
-            if (!CTS::DB::update_user_profile(uid, body.value("full_name", ""), body.value("role", ""),
-                                              body.value("profile_photo_path", ""), sess.username)) {
+            std::string err;
+            if (!CTS::DB::update_user_profile_scoped(
+                    sess.to_identity_scope(), uid, body.value("full_name", ""),
+                    body.value("role", ""), body.value("profile_photo_path", ""), err)) {
                 res.status = 400;
-                res.set_content("{\"error\":\"Profile update rejected.\"}", "application/json");
+                res.set_content(nlohmann::json({{"error", err}}).dump(), "application/json");
                 return;
             }
             g_global_state_version.fetch_add(1);
@@ -1921,9 +2541,9 @@ int main() {
 
     mtls_svr.Put(R"(/api/v1/users/([0-9a-fA-F-]{36})/status)", [](const httplib::Request& req, httplib::Response& res) {
         SessionData sess{};
-        if (!lookup_active_session(req, sess) || sess.role != "Administrator") {
+        if (!lookup_active_session(req, sess) || (sess.role != "Administrator" && sess.role != "TenantAdmin")) {
             res.status = 403;
-            res.set_content("{\"error\":\"Administrator role required.\"}", "application/json");
+            res.set_content("{\"error\":\"Administrator or TenantAdmin role required.\"}", "application/json");
             return;
         }
         const std::string uid = req.matches[1].str();
@@ -1931,7 +2551,7 @@ int main() {
             const auto body = nlohmann::json::parse(req.body);
             const bool active = body.value("is_active", true);
             std::string err;
-            if (!CTS::DB::toggle_user_status(uid, active, sess.username, err)) {
+            if (!CTS::DB::toggle_user_status_scoped(sess.to_identity_scope(), uid, active, err)) {
                 res.status = 400;
                 res.set_content(nlohmann::json({{"error", err}}).dump(), "application/json");
                 return;
@@ -1949,15 +2569,17 @@ int main() {
 
     mtls_svr.Delete(R"(/api/v1/users/([0-9a-fA-F-]{36}))", [](const httplib::Request& req, httplib::Response& res) {
         SessionData sess{};
-        if (!lookup_active_session(req, sess) || sess.role != "Administrator" || sess.device_type == "mobile_web") {
+        if (!lookup_active_session(req, sess) ||
+            (sess.role != "Administrator" && sess.role != "TenantAdmin") ||
+            sess.device_type == "mobile_web") {
             res.status = 403;
-            res.set_content("{\"error\":\"Desktop Administrator session required.\"}", "application/json");
+            res.set_content("{\"error\":\"Desktop Administrator or TenantAdmin session required.\"}", "application/json");
             return;
         }
         const std::string uid = req.matches[1].str();
         std::string photo_path;
         std::string err;
-        if (!CTS::DB::delete_user(uid, sess.username, photo_path, err)) {
+        if (!CTS::DB::delete_user_scoped(sess.to_identity_scope(), uid, photo_path, err)) {
             res.status = 400;
             res.set_content(nlohmann::json({{"error", err}}).dump(), "application/json");
             return;
@@ -1970,14 +2592,16 @@ int main() {
 
     mtls_svr.Post(R"(/api/v1/users/([0-9a-fA-F-]{36})/unlock-scrape)", [](const httplib::Request& req, httplib::Response& res) {
         SessionData sess{};
-        if (!lookup_active_session(req, sess) || sess.role != "Administrator" || sess.device_type == "mobile_web") {
+        if (!lookup_active_session(req, sess) ||
+            (sess.role != "Administrator" && sess.role != "TenantAdmin") ||
+            sess.device_type == "mobile_web") {
             res.status = 403;
-            res.set_content("{\"error\":\"Desktop Administrator session required.\"}", "application/json");
+            res.set_content("{\"error\":\"Desktop Administrator or TenantAdmin session required.\"}", "application/json");
             return;
         }
-        if (!CTS::DB::clear_user_scrape_lock(req.matches[1].str(), sess.username, sess.bound_cert_sha256)) {
+        if (!CTS::DB::clear_user_scrape_lock_scoped(sess.to_identity_scope(), req.matches[1].str(), sess.bound_cert_sha256)) {
             res.status = 404;
-            res.set_content("{\"error\":\"Target user not found.\"}", "application/json");
+            res.set_content("{\"error\":\"Target user not found in your tenancy scope.\"}", "application/json");
             return;
         }
         g_global_state_version.fetch_add(1);
@@ -1992,10 +2616,16 @@ int main() {
         }
         const std::string target = req.matches[1].str();
         const bool is_self = (target == sess.username || target == sess.user_id);
-        if (!is_self && (sess.role != "Administrator" || sess.device_type == "mobile_web")) {
-            res.status = 403;
-            res.set_content("{\"error\":\"Forbidden: Cannot modify another operator's password.\"}", "application/json");
-            return;
+        if (!is_self) {
+            std::string r_uid;
+            std::string r_uname;
+            std::string r_tenancy;
+            if (sess.device_type == "mobile_web" ||
+                !CTS::DB::can_caller_manage_target_user(sess.to_identity_scope(), target, r_uid, r_uname, r_tenancy)) {
+                res.status = 403;
+                res.set_content("{\"error\":\"Forbidden: Cannot modify password outside your tenancy scope.\"}", "application/json");
+                return;
+            }
         }
         try {
             const auto body = nlohmann::json::parse(req.body);
@@ -2015,8 +2645,7 @@ int main() {
         }
     });
 
-    // **WARNING: Revert system include quotes to angle brackets and remove template spacing before committing to Slipper or posting to Gentoo forums to maintain strict C++ standards compliance.**
-    // AVATAR STREAMING & UPLOAD (UUID or Username + Canonical Binary/Multipart/Base64 Decoder)
+    // AVATAR STREAMING & UPLOAD (Tenancy-Scoped Privacy Check)
     auto resolve_avatar_target_uuid = [](std::string_view raw_id) -> std::string {
         if (CTS::Validate::is_valid_uuid(raw_id)) {
             return std::string(raw_id);
@@ -2038,6 +2667,15 @@ int main() {
         if (uid.empty()) {
             res.status = 404;
             return;
+        }
+        if (uid != sess.user_id) {
+            std::string r_uid;
+            std::string r_uname;
+            std::string r_tenancy;
+            if (!CTS::DB::can_caller_manage_target_user(sess.to_identity_scope(), uid, r_uid, r_uname, r_tenancy)) {
+                res.status = 404;
+                return;
+            }
         }
         const std::string stored = CTS::DB::get_user_photo_path(uid);
         if (stored.empty()) {
@@ -2070,25 +2708,24 @@ int main() {
             res.set_content("{\"error\":\"Target operator not found.\"}", "application/json");
             return;
         }
-        if (uid != sess.user_id && sess.role != "Administrator") {
-            res.status = 403;
-            res.set_content("{\"error\":\"Forbidden.\"}", "application/json");
-            return;
+        if (uid != sess.user_id) {
+            std::string r_uid;
+            std::string r_uname;
+            std::string r_tenancy;
+            if (!CTS::DB::can_caller_manage_target_user(sess.to_identity_scope(), uid, r_uid, r_uname, r_tenancy)) {
+                res.status = 403;
+                res.set_content("{\"error\":\"Forbidden: Target operator outside your tenancy scope.\"}", "application/json");
+                return;
+            }
         }
 
         const std::string ctype = req.has_header("Content-Type") ? req.get_header_value("Content-Type") : "";
-        CTS_DEBUG_TRACE("CTS-AVATAR", "Incoming avatar upload for uid=" + uid +
-                                      " content_type='" + ctype + "' raw_body_bytes=" +
-                                      std::to_string(req.body.size()) + " multipart_files=" +
-                                      std::to_string(req.files.size()));
-
         if (req.body.size() > 8ULL * 1024ULL * 1024ULL) {
             res.status = 413;
             res.set_content("{\"error\":\"Avatar upload exceeds wire size ceiling.\"}", "application/json");
             return;
         }
 
-        // Canonicalise multipart, JSON Base64, or raw binary into raw_img bytes first (CWE-20)
         std::string raw_img;
         if (req.is_multipart_form_data() && !req.files.empty()) {
             raw_img = req.files.begin()->second.content;
@@ -2125,7 +2762,6 @@ int main() {
         std::string ext;
         std::string mime;
         if (!is_valid_image_payload(raw_img, ext, mime)) {
-            CTS_LOG_WARN("CTS-AVATAR", "Rejected non-PNG/JPEG avatar upload for uid=" + uid);
             res.status = 415;
             res.set_content("{\"error\":\"Only PNG or JPEG binary signatures are permitted.\"}", "application/json");
             return;
@@ -2146,12 +2782,10 @@ int main() {
         }
 
         g_global_state_version.fetch_add(1);
-        CTS_LOG_INFO("CTS-AVATAR", "Persisted verified " + mime + " avatar for uid=" + uid +
-                                   " (" + std::to_string(raw_img.size()) + " bytes).");
         res.set_content("{\"status\":\"success\"}", "application/json");
     });
 
-    // PER-USER EXTENSIONS & FEDERATED ENTITLEMENTS
+    // PER-USER EXTENSIONS & SCOPED FEDERATED ENTITLEMENTS
     mtls_svr.Get(R"(/api/v1/users/([0-9a-fA-F-]{36})/extensions)", [](const httplib::Request& req, httplib::Response& res) {
         SessionData sess{};
         if (!lookup_active_session(req, sess)) {
@@ -2159,10 +2793,15 @@ int main() {
             return;
         }
         const std::string target_uid = req.matches[1].str();
-        if (target_uid != sess.user_id && sess.role != "Administrator") {
-            res.status = 403;
-            res.set_content("{\"error\":\"Forbidden.\"}", "application/json");
-            return;
+        if (target_uid != sess.user_id) {
+            std::string r_uid;
+            std::string r_uname;
+            std::string r_tenancy;
+            if (!CTS::DB::can_caller_manage_target_user(sess.to_identity_scope(), target_uid, r_uid, r_uname, r_tenancy)) {
+                res.status = 403;
+                res.set_content("{\"error\":\"Forbidden.\"}", "application/json");
+                return;
+            }
         }
         std::string out_json;
         if (!CTS::SDUI::build_filtered_user_extensions_json(target_uid, sess.role, sess.device_type, out_json)) {
@@ -2174,21 +2813,25 @@ int main() {
 
     mtls_svr.Get(R"(/api/v1/users/([A-Za-z0-9_.-]{3,64})/entitlements)", [](const httplib::Request& req, httplib::Response& res) {
         SessionData sess{};
-        if (!lookup_active_session(req, sess) || sess.role != "Administrator") {
+        if (!lookup_active_session(req, sess) || (sess.role != "Administrator" && sess.role != "TenantAdmin")) {
             res.status = 403;
-            res.set_content("{\"error\":\"Administrator role required.\"}", "application/json");
+            res.set_content("{\"error\":\"Administrator or TenantAdmin role required.\"}", "application/json");
             return;
         }
 
         const std::string target_user = req.matches[1].str();
-        const std::string auth_hdr    = req.get_header_value("Authorization");
-        nlohmann::json aggregated     = nlohmann::json::array();
+        std::string r_uid;
+        std::string r_uname;
+        std::string target_tenancy;
+        if (!CTS::DB::can_caller_manage_target_user(sess.to_identity_scope(), target_user, r_uid, r_uname, target_tenancy)) {
+            res.status = 403;
+            res.set_content("{\"error\":\"Privacy Lock: Target operator is outside your tenancy scope.\"}", "application/json");
+            return;
+        }
 
-        // Take a thread-locked snapshot of active routes so background container
-        // registrations or evictions cannot mutate g_gateway_routes mid-loop.
+        const std::string auth_hdr = req.get_header_value("Authorization");
+        nlohmann::json aggregated  = nlohmann::json::array();
         const std::vector< RouteTarget > active_routes = snapshot_all_active_routes();
-        CTS_DEBUG_TRACE("CTS-ENTITLEMENTS", "Querying entitlements for user=" + target_user +
-                                            " across " + std::to_string(active_routes.size()) + " active app containers.");
 
         for (const auto& target : active_routes) {
             httplib::Client cli(target.host, target.port);
@@ -2196,15 +2839,18 @@ int main() {
             cli.set_read_timeout(3, 0);
 
             httplib::Headers headers = {
-                {"Authorization", auth_hdr},
-                {"X-CTS-User",    sess.username},
-                {"X-CTS-Role",    sess.role}
+                {"Authorization",           auth_hdr},
+                {"X-CTS-User",              sess.username},
+                {"X-CTS-User-Id",           sess.user_id},
+                {"X-CTS-Role",              sess.role},
+                {"X-CTS-Tenancy-Id",        sess.tenancy_id},
+                {"X-CTS-Parent-Tenancy-Id", sess.parent_tenancy_id},
+                {"X-CTS-Tenancy-Tier",      sess.tenancy_tier},
+                {"X-CTS-Server-Owner",      sess.is_server_owner ? "true" : "false"},
+                {"X-CTS-Target-Tenancy-Id", target_tenancy}
             };
 
-            const std::string upstream_path = target.prefix + "/entitlements/" + target_user;
-            CTS_DEBUG_TRACE("CTS-ENTITLEMENTS", "Forwarding GET -> " + target.host + ":" +
-                                                std::to_string(target.port) + upstream_path);
-
+            const std::string upstream_path = target.prefix + "/entitlements/" + r_uname;
             auto pr = cli.Get(upstream_path, headers);
             if (pr && pr->status == 200) {
                 try {
@@ -2231,20 +2877,27 @@ int main() {
 
     mtls_svr.Put(R"(/api/v1/users/([A-Za-z0-9_.-]{3,64})/entitlements/([A-Za-z0-9_-]{2,64}))", [](const httplib::Request& req, httplib::Response& res) {
         SessionData sess{};
-        if (!lookup_active_session(req, sess) || sess.role != "Administrator" || sess.device_type == "mobile_web") {
+        if (!lookup_active_session(req, sess) ||
+            (sess.role != "Administrator" && sess.role != "TenantAdmin") ||
+            sess.device_type == "mobile_web") {
             res.status = 403;
-            res.set_content("{\"error\":\"Desktop Administrator session required.\"}", "application/json");
+            res.set_content("{\"error\":\"Desktop Administrator or TenantAdmin session required.\"}", "application/json");
             return;
         }
 
         const std::string target_user = req.matches[1].str();
         const std::string target_app  = req.matches[2].str();
-        const std::string auth_hdr    = req.get_header_value("Authorization");
+        std::string r_uid;
+        std::string r_uname;
+        std::string target_tenancy;
+        if (!CTS::DB::can_caller_manage_target_user(sess.to_identity_scope(), target_user, r_uid, r_uname, target_tenancy)) {
+            res.status = 403;
+            res.set_content("{\"error\":\"Privacy Lock: Target operator is outside your tenancy scope.\"}", "application/json");
+            return;
+        }
 
-        // Snapshot active routes safely under shared lock before making upstream HTTP calls
+        const std::string auth_hdr = req.get_header_value("Authorization");
         const std::vector< RouteTarget > active_routes = snapshot_all_active_routes();
-        CTS_DEBUG_TRACE("CTS-ENTITLEMENTS", "Routing PUT entitlement update for user=" + target_user +
-                                            " target_app=" + target_app);
 
         for (const auto& target : active_routes) {
             if (std::find(target.managed_apps.begin(), target.managed_apps.end(), target_app) != target.managed_apps.end()) {
@@ -2253,16 +2906,19 @@ int main() {
                 cli.set_read_timeout(5, 0);
 
                 httplib::Headers headers = {
-                    {"Authorization", auth_hdr},
-                    {"Content-Type",  "application/json"},
-                    {"X-CTS-User",    sess.username},
-                    {"X-CTS-Role",    sess.role}
+                    {"Authorization",           auth_hdr},
+                    {"Content-Type",            "application/json"},
+                    {"X-CTS-User",              sess.username},
+                    {"X-CTS-User-Id",           sess.user_id},
+                    {"X-CTS-Role",              sess.role},
+                    {"X-CTS-Tenancy-Id",        sess.tenancy_id},
+                    {"X-CTS-Parent-Tenancy-Id", sess.parent_tenancy_id},
+                    {"X-CTS-Tenancy-Tier",      sess.tenancy_tier},
+                    {"X-CTS-Server-Owner",      sess.is_server_owner ? "true" : "false"},
+                    {"X-CTS-Target-Tenancy-Id", target_tenancy}
                 };
 
-                const std::string upstream_path = target.prefix + "/entitlements/" + target_user + "/" + target_app;
-                CTS_DEBUG_TRACE("CTS-ENTITLEMENTS", "Forwarding PUT -> " + target.host + ":" +
-                                                    std::to_string(target.port) + upstream_path);
-
+                const std::string upstream_path = target.prefix + "/entitlements/" + r_uname + "/" + target_app;
                 auto pr = cli.Put(upstream_path, headers, req.body, "application/json");
                 if (pr) {
                     res.status = pr->status;
@@ -2280,27 +2936,28 @@ int main() {
     });
 
     // --------------------------------------------------------------------------
-    // ENDPOINT MANAGEMENT & TWO-QR MOBILE / TABLET KEYCHAIN ENROLMENT
+    // SCOPED ENDPOINT MANAGEMENT & TWO-QR MOBILE / TABLET KEYCHAIN ENROLMENT
     // --------------------------------------------------------------------------
     mtls_svr.Get("/api/v1/devices", [](const httplib::Request& req, httplib::Response& res) {
         SessionData sess{};
-        if (!lookup_active_session(req, sess) || sess.role != "Administrator") {
+        if (!lookup_active_session(req, sess) || (sess.role != "Administrator" && sess.role != "TenantAdmin")) {
             res.status = 403;
             return;
         }
-        res.set_content(CTS::DB::get_all_devices_json(), "application/json");
+        res.set_content(CTS::DB::get_scoped_devices_json(sess.to_identity_scope()), "application/json");
     });
 
     mtls_svr.Delete(R"(/api/v1/devices/([0-9a-fA-F-]{36}))", [](const httplib::Request& req, httplib::Response& res) {
         SessionData sess{};
-        if (!lookup_active_session(req, sess) || sess.role != "Administrator") {
+        if (!lookup_active_session(req, sess) || (sess.role != "Administrator" && sess.role != "TenantAdmin")) {
             res.status = 403;
             return;
         }
         const std::string dev_id = req.matches[1].str();
-        if (!CTS::DB::revoke_device(dev_id, sess.username)) {
-            res.status = 404;
-            res.set_content("{\"error\":\"Endpoint not found.\"}", "application/json");
+        std::string err;
+        if (!CTS::DB::revoke_device_scoped(sess.to_identity_scope(), dev_id, err)) {
+            res.status = 403;
+            res.set_content(nlohmann::json({{"error", err}}).dump(), "application/json");
             return;
         }
         purge_sessions_for_device(dev_id);
@@ -2310,9 +2967,11 @@ int main() {
 
     mtls_svr.Post("/api/v1/devices/mobile-web/enrol", [&cfg](const httplib::Request& req, httplib::Response& res) {
         SessionData sess{};
-        if (!lookup_active_session(req, sess) || sess.role != "Administrator" || sess.device_type == "mobile_web") {
+        if (!lookup_active_session(req, sess) ||
+            (sess.role != "Administrator" && sess.role != "TenantAdmin") ||
+            sess.device_type == "mobile_web") {
             res.status = 403;
-            res.set_content("{\"error\":\"Desktop Administrator session required to pair mobile endpoints.\"}", "application/json");
+            res.set_content("{\"error\":\"Desktop Administrator or TenantAdmin session required to pair mobile endpoints.\"}", "application/json");
             return;
         }
 
@@ -2320,7 +2979,10 @@ int main() {
             const auto body = nlohmann::json::parse(req.body);
             const std::string machine_name = body.value("machine_name", "");
             const std::string platform     = body.value("target_platform", "ios");
-            const std::string target_user  = body.value("username", sess.username);
+            std::string target_user        = CTS::Validate::trim_ascii(body.value("username", ""));
+            if (target_user.empty()) {
+                target_user = sess.username;
+            }
 
             if (!CTS::Validate::is_valid_machine_name(machine_name) ||
                 (platform != "ios" && platform != "android") ||
@@ -2330,14 +2992,18 @@ int main() {
                 return;
             }
 
-            const std::string target_uid = CTS::DB::get_user_id_by_username(target_user);
-            if (target_uid.empty()) {
-                res.status = 404;
-                res.set_content("{\"error\":\"Target operator not found.\"}", "application/json");
+            std::string target_uid;
+            std::string resolved_uname;
+            std::string target_tenancy = sess.tenancy_id;
+            if (target_user == sess.username) {
+                target_uid = sess.user_id;
+            } else if (!CTS::DB::can_caller_manage_target_user(
+                           sess.to_identity_scope(), target_user, target_uid, resolved_uname, target_tenancy)) {
+                res.status = 403;
+                res.set_content("{\"error\":\"Privacy Lock: Target operator is outside your tenancy scope.\"}", "application/json");
                 return;
             }
 
-            // 1. Generate WireGuard Curve25519 keypair for the mobile split-tunnel
             unsigned char wg_sk[crypto_box_SECRETKEYBYTES];
             unsigned char wg_pk[crypto_box_PUBLICKEYBYTES];
             randombytes_buf(wg_sk, sizeof(wg_sk));
@@ -2352,10 +3018,8 @@ int main() {
             sodium_bin2base64(pk_b64.data(), pk_b64.size(), wg_pk, sizeof(wg_pk), sodium_base64_VARIANT_ORIGINAL);
             sodium_memzero(wg_sk, sizeof(wg_sk));
 
-            // 2. Generate 8-digit PKCS#12 unlock PIN (shown once on desktop screen)
             const std::string p12_pin = std::to_string(randombytes_uniform(90000000U) + 10000000U);
 
-            // 3. Mint signed mobile_web mTLS certificate & encrypted PKCS#12 bundle
             CTS::PKI::IssuedClientCert signed_cert{};
             std::string p12_b64;
             std::string ca_der_b64;
@@ -2367,7 +3031,6 @@ int main() {
                 return;
             }
 
-            // 4. Allocate deterministic IP in trusted subnet & commit 1:1 mobile_web device
             pqxx::connection conn(cfg.db_conn_string);
             pqxx::work W(conn);
             W.exec("SELECT pg_advisory_xact_lock(73918201)");
@@ -2437,11 +3100,11 @@ int main() {
 
             CTS::DB::append_security_audit_log("MOBILE_WEB_ENROL_INIT", sess.username, sess.bound_cert_sha256,
                                                req.path, "", "Minted 2-QR mobile_web enrolment for '" +
-                                               machine_name + "' (" + platform + ") at " + assigned_ip);
+                                               machine_name + "' (" + platform + ") at " + assigned_ip,
+                                               target_tenancy);
             CTS::DB::sync_wireguard_conf();
             g_global_state_version.fetch_add(1);
 
-            // Build QR 1 (Standard WireGuard Split-Tunnel INI) & QR 2 (Internal Keychain URL)
             std::ostringstream wg_ini;
             wg_ini << "[Interface]\n"
                    << "PrivateKey = " << sk_b64.data() << "\n"
@@ -2449,7 +3112,7 @@ int main() {
                    << "DNS = " << cfg.vpn_gateway_ip << "\n\n"
                    << "[Peer]\n"
                    << "PublicKey = " << cfg.vpn_server_pubkey << "\n"
-                   << "Endpoint = " << cfg.vpn_external_ip << ":" << cfg.vpn_port << "\n"
+                   << "Endpoint = " << cfg.vpn_external_ip << ":" << std::to_string(cfg.vpn_port) << "\n"
                    << "AllowedIPs = " << cfg.vpn_gateway_ip << "/32, " << cfg.api_internal_ip << "/32\n"
                    << "PersistentKeepalive = 25\n";
             sodium_memzero(sk_b64.data(), sk_b64.size());
@@ -2489,7 +3152,9 @@ int main() {
 
     mtls_svr.Get("/api/v1/devices/mobile-web/latest-qr", [](const httplib::Request& req, httplib::Response& res) {
         SessionData sess{};
-        if (!lookup_active_session(req, sess) || sess.role != "Administrator" || sess.device_type == "mobile_web") {
+        if (!lookup_active_session(req, sess) ||
+            (sess.role != "Administrator" && sess.role != "TenantAdmin") ||
+            sess.device_type == "mobile_web") {
             res.status = 403;
             return;
         }
@@ -2504,20 +3169,38 @@ int main() {
     });
 
     // --------------------------------------------------------------------------
-    // SCOPED WARRANT PIPELINE & HASH-CHAINED SECURITY AUDIT LOG ROUTES
+    // TENANCY-SCOPED STATUTORY DIGITAL WARRANT PIPELINE & AUDIT LOG ROUTES
     // --------------------------------------------------------------------------
     mtls_svr.Get("/api/v1/warrants", [](const httplib::Request& req, httplib::Response& res) {
         SessionData sess{};
-        if (!lookup_active_session(req, sess) || sess.role != "Administrator" || sess.device_type == "mobile_web") {
+        if (!lookup_active_session(req, sess) || !sess.is_root_infrastructure_admin() || sess.device_type == "mobile_web") {
             res.status = 403;
             return;
         }
         res.set_content(CTS::DB::get_all_warrants_json(), "application/json");
     });
 
+    mtls_svr.Get("/api/v1/warrants/auditor-options", [](const httplib::Request& req, httplib::Response& res) {
+        SessionData sess{};
+        if (!lookup_active_session(req, sess) || !sess.is_root_infrastructure_admin() || sess.device_type == "mobile_web") {
+            res.status = 403;
+            return;
+        }
+        res.set_content(CTS::DB::get_warrant_auditor_options_json(), "application/json");
+    });
+
+    mtls_svr.Get("/api/v1/warrants/tenancy-options", [](const httplib::Request& req, httplib::Response& res) {
+        SessionData sess{};
+        if (!lookup_active_session(req, sess) || !sess.is_root_infrastructure_admin() || sess.device_type == "mobile_web") {
+            res.status = 403;
+            return;
+        }
+        res.set_content(CTS::DB::get_warrant_tenancy_options_json(), "application/json");
+    });
+
     mtls_svr.Post("/api/v1/warrants", [](const httplib::Request& req, httplib::Response& res) {
         SessionData sess{};
-        if (!lookup_active_session(req, sess) || sess.role != "Administrator" || sess.device_type == "mobile_web") {
+        if (!lookup_active_session(req, sess) || !sess.is_root_infrastructure_admin() || sess.device_type == "mobile_web") {
             res.status = 403;
             return;
         }
@@ -2525,20 +3208,29 @@ int main() {
             const auto b = nlohmann::json::parse(req.body);
             int hours = 24;
             if (b.contains("valid_hours")) {
-                hours = b["valid_hours"].is_string()
-                            ? std::stoi(b["valid_hours"].get< std::string >())
-                            : b["valid_hours"].get< int >();
+                if (b["valid_hours"].is_number_integer()) {
+                    hours = b["valid_hours"].get< int >();
+                } else if (b["valid_hours"].is_string()) {
+                    const std::string hs = CTS::Validate::trim_ascii(b["valid_hours"].get< std::string >());
+                    auto [ptr, ec] = std::from_chars(hs.data(), hs.data() + hs.size(), hours);
+                    if (ec != std::errc{} || ptr != hs.data() + hs.size()) {
+                        res.status = 400;
+                        res.set_content("{\"error\":\"valid_hours must be an integer (1..720).\"}", "application/json");
+                        return;
+                    }
+                }
             }
             std::string err;
             if (!CTS::DB::create_warrant_authorisation(
+                    sess.to_identity_scope(),
                     b.value("warrant_reference", ""),
                     b.value("issuing_authority", ""),
                     b.value("document_sha256", ""),
                     b.value("target_user_id", ""),
+                    b.value("subject_tenancy_id", "root"),
+                    b.value("subject_resource_scope", "*"),
                     b.value("allowed_route_prefix", ""),
                     hours,
-                    sess.user_id,
-                    sess.username,
                     err)) {
                 res.status = 400;
                 res.set_content(nlohmann::json({{"error", err}}).dump(), "application/json");
@@ -2554,11 +3246,11 @@ int main() {
 
     mtls_svr.Delete(R"(/api/v1/warrants/([0-9a-fA-F-]{36}))", [](const httplib::Request& req, httplib::Response& res) {
         SessionData sess{};
-        if (!lookup_active_session(req, sess) || sess.role != "Administrator" || sess.device_type == "mobile_web") {
+        if (!lookup_active_session(req, sess) || !sess.is_root_infrastructure_admin() || sess.device_type == "mobile_web") {
             res.status = 403;
             return;
         }
-        if (!CTS::DB::revoke_warrant_authorisation(req.matches[1].str(), sess.username)) {
+        if (!CTS::DB::revoke_warrant_authorisation(sess.to_identity_scope(), req.matches[1].str())) {
             res.status = 404;
             res.set_content("{\"error\":\"Warrant not found.\"}", "application/json");
             return;
@@ -2569,16 +3261,17 @@ int main() {
 
     mtls_svr.Get("/api/v1/audit-log", [](const httplib::Request& req, httplib::Response& res) {
         SessionData sess{};
-        if (!lookup_active_session(req, sess) || (sess.role != "Administrator" && sess.role != "Auditor")) {
+        if (!lookup_active_session(req, sess) ||
+            (sess.role != "Administrator" && sess.role != "TenantAdmin" && sess.role != "Auditor")) {
             res.status = 403;
             return;
         }
-        res.set_content(CTS::DB::get_security_audit_log_json(250), "application/json");
+        res.set_content(CTS::DB::get_scoped_security_audit_log_json(sess.to_identity_scope(), 250), "application/json");
     });
 
     mtls_svr.Post("/api/v1/admin/provision", [&cfg](const httplib::Request& req, httplib::Response& res) {
         SessionData sess{};
-        if (!lookup_active_session(req, sess) || sess.role != "Administrator" || sess.device_type == "mobile_web") {
+        if (!lookup_active_session(req, sess) || !sess.is_root_infrastructure_admin() || sess.device_type == "mobile_web") {
             res.status = 403;
             return;
         }
@@ -2617,8 +3310,7 @@ int main() {
     });
 
     // --------------------------------------------------------------------------
-    // PLANE B mTLS API DISCOVERY, COMPILED-IN PLUGINS & AGNOSTIC TRAFFIC COP
-    // Cel-Tech-Serv Pty Ltd - CTS Zero Trust Engine (AGPL-3.0-or-later)
+    // PLANE B mTLS API DISCOVERY, COMPILED-IN PLUGINS & MULTI-TENANT TRAFFIC COP
     // --------------------------------------------------------------------------
     mtls_svr.Get("/api/v1/discovery", [](const httplib::Request& req, httplib::Response& res) {
         const std::string fmt = req.has_param("format") ? req.get_param_value("format") : "json";
@@ -2642,10 +3334,20 @@ int main() {
         out_caller.user_id           = sess.user_id;
         out_caller.username          = sess.username;
         out_caller.role              = sess.role;
+        out_caller.tenancy_id        = sess.tenancy_id;
+        out_caller.parent_tenancy_id = sess.parent_tenancy_id;
+        out_caller.tenancy_tier      = sess.tenancy_tier;
+        out_caller.is_server_owner   = sess.is_server_owner;
         out_caller.device_id         = sess.device_id;
         out_caller.device_type       = sess.device_type;
         out_caller.bound_cert_sha256 = sess.bound_cert_sha256;
-        CTS::DB::check_active_warrant(sess.username, req.path, out_caller.warrant_reference);
+
+        CTS::DB::ActiveWarrantContext wctx{};
+        if (req.method == "GET" && CTS::DB::check_active_warrant_context(sess.username, req.path, wctx)) {
+            out_caller.warrant_reference       = wctx.warrant_reference;
+            out_caller.warrant_subject_tenancy = wctx.subject_tenancy_id;
+            out_caller.warrant_resource_scope  = wctx.subject_resource_scope;
+        }
         return true;
     };
 
@@ -2696,8 +3398,10 @@ int main() {
             }
         }
 
-        std::string warrant_ref;
-        CTS::DB::check_active_warrant(session_snapshot.username, req.path, warrant_ref);
+        CTS::DB::ActiveWarrantContext warrant_ctx{};
+        const bool warrant_get_active =
+            (req.method == "GET") &&
+            CTS::DB::check_active_warrant_context(session_snapshot.username, req.path, warrant_ctx);
 
         httplib::Client cli(target.host, target.port);
         cli.set_connection_timeout(5, 0);
@@ -2708,20 +3412,27 @@ int main() {
                                       : "application/json";
 
         httplib::Headers proxy_headers = {
-            {"Authorization",     "Bearer " + token},
-            {"Content-Type",      ctype},
-            {"X-CTS-User",        session_snapshot.username},
-            {"X-CTS-User-Id",     session_snapshot.user_id},
-            {"X-CTS-Role",        session_snapshot.role},
-            {"X-CTS-Device-Type", session_snapshot.device_type}
+            {"Authorization",           "Bearer " + token},
+            {"Content-Type",            ctype},
+            {"X-CTS-User",              session_snapshot.username},
+            {"X-CTS-User-Id",           session_snapshot.user_id},
+            {"X-CTS-Role",              session_snapshot.role},
+            {"X-CTS-Tenancy-Id",        session_snapshot.tenancy_id},
+            {"X-CTS-Parent-Tenancy-Id", session_snapshot.parent_tenancy_id},
+            {"X-CTS-Tenancy-Tier",      session_snapshot.tenancy_tier},
+            {"X-CTS-Server-Owner",      session_snapshot.is_server_owner ? "true" : "false"},
+            {"X-CTS-Device-Type",       session_snapshot.device_type}
         };
-        if (!warrant_ref.empty()) {
-            proxy_headers.emplace("X-CTS-Warrant-Ref", warrant_ref);
+        if (warrant_get_active) {
+            proxy_headers.emplace("X-CTS-Warrant-Ref",     warrant_ctx.warrant_reference);
+            proxy_headers.emplace("X-CTS-Warrant-Tenancy", warrant_ctx.subject_tenancy_id);
+            proxy_headers.emplace("X-CTS-Warrant-Scope",   warrant_ctx.subject_resource_scope);
         }
 
         const std::string forward_uri = build_forward_path_with_query(req);
         CTS_DEBUG_TRACE("CTS-PROXY", "Forwarding " + req.method + " " + forward_uri +
-                                     " (" + std::to_string(req.body.size()) + " bytes) -> " +
+                                     " [tenancy=" + session_snapshot.tenancy_id +
+                                     " role=" + session_snapshot.role + "] -> " +
                                      target.host + ":" + std::to_string(target.port));
 
         httplib::Result proxy_res;
@@ -2774,4 +3485,5 @@ int main() {
 
     bootstrap_svr.stop();
     return EXIT_SUCCESS;
+    // [LANDMARK END: SECTION_PLANE_B_MULTITENANT_MTLS_GATEWAY]
 }

@@ -462,9 +462,52 @@ bool is_valid_username(std::string_view input) noexcept {
     return true;
 }
 
+// [LANDMARK START: SECTION_VALIDATE_ROLE_AND_TENANCY]
 bool is_valid_role(std::string_view input) noexcept {
-    return input == "Administrator" || input == "Operator" || input == "Auditor" || input == "User";
+    return input == "Administrator" ||
+           input == "TenantAdmin"   ||
+           input == "Operator"      ||
+           input == "Auditor"       ||
+           input == "User";
 }
+
+bool is_valid_tenancy_id(std::string_view input) noexcept {
+    if (input.size() < 2 || input.size() > 64) return false;
+    const char first = input[0];
+    if (!((first >= 'A' && first <= 'Z') ||
+          (first >= 'a' && first <= 'z') ||
+          (first >= '0' && first <= '9'))) {
+        return false;
+    }
+    for (char c : input) {
+        if (!((c >= 'A' && c <= 'Z') ||
+              (c >= 'a' && c <= 'z') ||
+              (c >= '0' && c <= '9') ||
+              c == '_' || c == '-')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool is_valid_tenancy_tier(std::string_view input) noexcept {
+    return input == "ROOT" || input == "FIRM" || input == "CLIENT";
+}
+
+bool is_valid_resource_scope(std::string_view input) noexcept {
+    if (input == "*") return true;
+    if (input.size() < 2 || input.size() > 120) return false;
+    for (char c : input) {
+        if (!((c >= 'A' && c <= 'Z') ||
+              (c >= 'a' && c <= 'z') ||
+              (c >= '0' && c <= '9') ||
+              c == '_' || c == '-' || c == ':' || c == '.')) {
+            return false;
+        }
+    }
+    return true;
+}
+// [LANDMARK END: SECTION_VALIDATE_ROLE_AND_TENANCY]
 
 bool is_valid_email(std::string_view input) noexcept {
     if (input.size() < 5 || input.size() > 254) return false;

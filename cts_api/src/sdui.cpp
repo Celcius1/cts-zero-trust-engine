@@ -810,7 +810,9 @@ std::string AppLayout::render() const {
 }
 
 // ==============================================================================
-// SERVER-SIDE POSIX LOADER, CWE-20 ENDPOINT VALIDATOR & ZERO-TRUST PRUNER
+// [LANDMARK START: SECTION_SDUI_SERVER_LOADER_DYNAMIC_ADMIN_AND_STUDIO]
+// SERVER-SIDE POSIX LOADER, SOURCE-GENERATED CONTROL PANEL & ZERO-TRUST PRUNER
+// Copyright (C) 2026 Cel-Tech-Serv Pty Ltd - License: AGPL-3.0-or-later
 // ==============================================================================
 namespace {
 
@@ -822,6 +824,8 @@ struct DirCloser {
     }
 };
 using DirPtr = std::unique_ptr< DIR, DirCloser >;
+
+std::atomic< uint64_t > g_sdui_tmp_seq{0};
 
 // CWE-20 Filename Allow-List: [A-Za-z0-9_.-]+ ending in ".json", never hidden
 bool is_safe_json_filename(std::string_view name) noexcept {
@@ -840,11 +844,27 @@ bool is_safe_json_filename(std::string_view name) noexcept {
     return true;
 }
 
-// CWE-20 Endpoint Allow-List: Must be a relative gateway route starting with
-// a single '/' (blocks external http://, protocol-relative //, and .. traversal)
+// CWE-20 Node ID Allow-List for Point-and-Click WYSIWYG Builder hit-testing
+bool is_safe_sdui_node_id(std::string_view nid) noexcept {
+    if (nid.empty() || nid.size() > 96) {
+        return false;
+    }
+    for (char c : nid) {
+        const bool ok = (c >= 'A' && c <= 'Z') ||
+                        (c >= 'a' && c <= 'z') ||
+                        (c >= '0' && c <= '9') ||
+                        c == '_' || c == '-' || c == '.' || c == ':';
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// CWE-20 Endpoint Allow-List: Must be a relative gateway route starting with '/'
 bool is_safe_sdui_endpoint(std::string_view ep) noexcept {
     if (ep.empty()) {
-        return true; // Optional endpoints may be empty
+        return true;
     }
     if (ep.size() > 256 || ep[0] != '/' || (ep.size() > 1 && ep[1] == '/')) {
         return false;
@@ -861,11 +881,13 @@ bool is_safe_sdui_endpoint(std::string_view ep) noexcept {
     return true;
 }
 
-// Race-free POSIX anchored file read + fstat regular-file verification
+// Race-free POSIX anchored file read + fstat regular-file verification (Zero TOCTOU)
 bool read_json_at_dirfd(int dir_fd, const char* filename, nlohmann::json& out_json) {
     int fd = ::openat(dir_fd, filename, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd == -1) {
-        CTS_LOG_ERROR("CTS-SDUI", std::string("openat(") + filename + ") failed: " + std::strerror(errno));
+        if (errno != ENOENT) {
+            CTS_LOG_ERROR("CTS-SDUI", std::string("openat(") + filename + ") failed: " + std::strerror(errno));
+        }
         return false;
     }
 
@@ -909,7 +931,32 @@ bool read_json_at_dirfd(int dir_fd, const char* filename, nlohmann::json& out_js
     }
 }
 
-// Evaluates role requirement against caller's authenticated session role
+bool write_all_sdui_fd(int fd, std::string_view data) {
+    std::size_t written = 0;
+    while (written < data.size()) {
+        ssize_t n = ::write(fd, data.data() + written, data.size() - written);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            CTS_LOG_ERROR("CTS-SDUI", std::string("write() failed: ") + std::strerror(errno));
+            return false;
+        }
+        written += static_cast< std::size_t >(n);
+    }
+    return true;
+}
+
+// Hierarchical Zero-Trust Role Clearance Rank
+// Administrator (40) > TenantAdmin (30) > Operator (20) > User (10)
+int role_clearance_rank(std::string_view role) noexcept {
+    if (role == "Administrator") return 40;
+    if (role == "TenantAdmin")   return 30;
+    if (role == "Operator")      return 20;
+    if (role == "User")          return 10;
+    return 0;
+}
+
 bool role_permits_node(const nlohmann::json& node, std::string_view caller_role) {
     if (!node.contains("requires_role") || !node["requires_role"].is_string()) {
         return true;
@@ -918,14 +965,21 @@ bool role_permits_node(const nlohmann::json& node, std::string_view caller_role)
     if (req_role.empty()) {
         return true;
     }
-    // System Administrators pass all subordinate role gates
     if (caller_role == "Administrator") {
         return true;
     }
-    return caller_role == req_role;
+    if (req_role == "Administrator") {
+        return false;
+    }
+    if (req_role == "Auditor") {
+        return caller_role == "Auditor" || caller_role == "TenantAdmin";
+    }
+    if (caller_role == "Auditor") {
+        return req_role == "User";
+    }
+    return role_clearance_rank(caller_role) >= role_clearance_rank(req_role);
 }
 
-// Evaluates surface policy for mobile_web vs native mobile vs desktop
 bool surface_permits_node(const nlohmann::json& node,
                           std::string_view caller_device_type,
                           bool is_top_level_app) {
@@ -937,7 +991,6 @@ bool surface_permits_node(const nlohmann::json& node,
             node["surfaces"].contains("mobile_web") && node["surfaces"]["mobile_web"].is_boolean()) {
             return node["surfaces"]["mobile_web"].get< bool >();
         }
-        // Top-level apps and mutating controls default-deny on mobile_web if unspecified
         if (is_top_level_app) {
             return false;
         }
@@ -950,11 +1003,12 @@ bool surface_permits_node(const nlohmann::json& node,
     return true;
 }
 
-// Validates all endpoint properties inside a component node against CWE-20 rules
+// Validates all endpoint properties (including WYSIWYG design_select_action)
 bool endpoints_are_safe(const nlohmann::json& node) {
-    static constexpr std::array< std::string_view, 8 > kEndpointKeys = {
+    static constexpr std::array< std::string_view, 9 > kEndpointKeys = {
         "action", "target", "stream_endpoint", "snapshot_endpoint",
-        "source_endpoint", "session_endpoint", "options_endpoint", "select_action"
+        "source_endpoint", "session_endpoint", "options_endpoint",
+        "select_action", "design_select_action"
     };
 
     auto check_obj = [](const nlohmann::json& obj) -> bool {
@@ -989,8 +1043,6 @@ bool endpoints_are_safe(const nlohmann::json& node) {
     return true;
 }
 
-// Recursively prunes an SDUI component node tree in place. Returns false if
-// this node itself must be stripped for the current caller.
 bool prune_component_node(nlohmann::json& node,
                           std::string_view caller_role,
                           std::string_view caller_device_type) {
@@ -1003,7 +1055,6 @@ bool prune_component_node(nlohmann::json& node,
         return false;
     }
 
-    // Prune nested ModalButton form/content payload; drop ModalButton if its child is pruned
     if (node.contains("properties") && node["properties"].is_object()) {
         auto& props = node["properties"];
         if (props.contains("form") && props["form"].is_object()) {
@@ -1012,7 +1063,6 @@ bool prune_component_node(nlohmann::json& node,
             }
         }
 
-        // Prune DataGrid row_actions individually
         if (props.contains("row_actions") && props["row_actions"].is_array()) {
             nlohmann::json kept_actions = nlohmann::json::array();
             for (auto& act : props["row_actions"]) {
@@ -1034,7 +1084,6 @@ bool prune_component_node(nlohmann::json& node,
         }
     }
 
-    // Recursively prune children arrays or single child objects
     if (node.contains("children")) {
         if (node["children"].is_array()) {
             nlohmann::json kept_children = nlohmann::json::array();
@@ -1045,7 +1094,6 @@ bool prune_component_node(nlohmann::json& node,
             }
             node["children"] = std::move(kept_children);
 
-            // Drop empty TabPanels if every widget inside the tab was pruned
             if (node.value("type", "") == "TabPanel" && node["children"].empty()) {
                 return false;
             }
@@ -1062,7 +1110,6 @@ bool prune_component_node(nlohmann::json& node,
     return true;
 }
 
-// Collects sorted .json filenames from an open directory stream
 std::vector< std::string > list_sorted_json_files(DIR* dirp) {
     std::vector< std::string > names;
     while (const struct dirent* ent = ::readdir(dirp)) {
@@ -1075,17 +1122,574 @@ std::vector< std::string > list_sorted_json_files(DIR* dirp) {
     return names;
 }
 
+bool is_valid_sdui_component_type(std::string_view comp_type) noexcept {
+    static constexpr std::array< std::string_view, 25 > kAllowedTypes = {
+        "StackPanel", "GridPanel", "SplitView", "Card", "TabPanel",
+        "TabControl", "Accordion", "AccordionSection", "TextBlock",
+        "AlertBanner", "StatCard", "DataGrid", "KeyValueList", "TreeView",
+        "TimelineFeed", "ChartWidget", "ActionForm", "Button", "ModalButton",
+        "ConfirmButton", "SearchFilterBar", "MediaStreamTile",
+        "DocumentViewer", "TerminalSession", "QrCodeDisplay"
+    };
+    for (std::string_view allowed : kAllowedTypes) {
+        if (comp_type == allowed) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool validate_component_tree_recursive(const nlohmann::json& node,
+                                       int current_depth,
+                                       int max_depth,
+                                       std::string& out_error) {
+    if (current_depth > max_depth) {
+        out_error = "SDUI layout exceeds maximum nesting depth (" + std::to_string(max_depth) + ")";
+        return false;
+    }
+    if (!node.is_object()) {
+        out_error = "SDUI component node must be a JSON object";
+        return false;
+    }
+
+    const std::string comp_type = node.value("type", "");
+    if (!is_valid_sdui_component_type(comp_type)) {
+        out_error = "Unsupported or disallowed SDUI component type: '" + comp_type + "'";
+        return false;
+    }
+
+    if (node.contains("requires_role") && node["requires_role"].is_string()) {
+        const std::string role = node["requires_role"].get< std::string >();
+        if (!role.empty() && !Validate::is_valid_role(role)) {
+            out_error = "Invalid requires_role value in component '" + comp_type + "'";
+            return false;
+        }
+    }
+
+    if (node.contains("node_id") && node["node_id"].is_string()) {
+        const std::string nid = node["node_id"].get< std::string >();
+        if (!nid.empty() && !is_safe_sdui_node_id(nid)) {
+            out_error = "Invalid node_id format on component '" + comp_type + "'";
+            return false;
+        }
+    }
+
+    if (node.contains("design_mode") && !node["design_mode"].is_boolean()) {
+        out_error = "'design_mode' property must be a boolean";
+        return false;
+    }
+    if (node.contains("design_selected") && !node["design_selected"].is_boolean()) {
+        out_error = "'design_selected' property must be a boolean";
+        return false;
+    }
+
+    if (!endpoints_are_safe(node)) {
+        out_error = "Component '" + comp_type + "' contains a non-relative or unsafe endpoint";
+        return false;
+    }
+
+    if (node.contains("properties") && node["properties"].is_object()) {
+        const auto& props = node["properties"];
+        if (props.contains("form") && !props["form"].is_null()) {
+            if (!validate_component_tree_recursive(props["form"], current_depth + 1, max_depth, out_error)) {
+                return false;
+            }
+        }
+        if (props.contains("row_actions") && props["row_actions"].is_array()) {
+            for (const auto& act : props["row_actions"]) {
+                if (!act.is_object() || !endpoints_are_safe(act)) {
+                    out_error = "DataGrid row_action failed CWE-20 endpoint validation";
+                    return false;
+                }
+            }
+        }
+    }
+
+    if (node.contains("children") && !node["children"].is_null()) {
+        if (node["children"].is_array()) {
+            for (const auto& child : node["children"]) {
+                if (!validate_component_tree_recursive(child, current_depth + 1, max_depth, out_error)) {
+                    return false;
+                }
+            }
+        } else if (node["children"].is_object()) {
+            if (!validate_component_tree_recursive(node["children"], current_depth + 1, max_depth, out_error)) {
+                return false;
+            }
+        } else {
+            out_error = "Component 'children' property must be an array, object, or null";
+            return false;
+        }
+    }
+
+    return true;
+}
+
 } // namespace
+
+// ==============================================================================
+// C++20 SOURCE-GENERATED ADMINISTRATION CONTROL PANEL & APP RBAC SUB-MENUS
+// Replaces static admin_provision.json with a caller-scoped, dynamically
+// mutated layout built directly from CTS::SDUI primitives.
+// ==============================================================================
+nlohmann::json build_dynamic_admin_control_panel_json(
+    const CTS::DB::CallerIdentityScope& caller,
+    const std::vector< DynamicAdminTabSpec >& dynamic_admin_tabs) {
+    const bool is_root_owner =
+        caller.is_server_owner || (caller.role == "Administrator" && caller.tenancy_id == "root");
+    const bool can_manage_iam = caller.is_admin_or_tenant_admin();
+
+    CTS_DEBUG_TRACE("CTS-SDUI-ADMIN", "Generating source-driven Control Panel for user=" + caller.username +
+                                      " role=" + caller.role + " tenancy=" + caller.tenancy_id +
+                                      " dynamic_app_tabs=" + std::to_string(dynamic_admin_tabs.size()));
+
+    auto root_tabs = std::make_shared< TabControl >();
+    root_tabs->set_mobile_web_allowed(true);
+
+    // --------------------------------------------------------------------------
+    // TAB 1: TENANCIES & REALMS (Server Owner provisions Firm Tenancies;
+    //        Firm Owners provision isolated Client Sub-Tenancies)
+    // --------------------------------------------------------------------------
+    if (can_manage_iam && (is_root_owner || caller.tenancy_tier == "FIRM")) {
+        auto tenancy_tab = std::make_shared< TabPanel >(
+            is_root_owner ? "Firm Tenancies" : "Client Tenancies",
+            "Domain"
+        );
+        tenancy_tab->set_mobile_web_allowed(true);
+
+        if (is_root_owner) {
+            tenancy_tab->add_child(std::make_shared< AlertBanner >(
+                "info",
+                "Zero-Trust Landlord Privacy Lock",
+                "Once a Firm Tenancy has an active Firm Owner, its internal operators, endpoints, and uploaded application data are sealed from Root Infrastructure. Only tenancy health and seat counts remain visible unless a statutory Digital Warrant is active."
+            ));
+
+            auto firm_form = std::make_shared< ActionForm >(
+                "iam_provision_firm_form",
+                "Provision Sealed Firm Tenancy & Owner (.cai)",
+                "/api/v1/tenancies/provision-firm",
+                "Create Firm & Dispatch Owner .cai Email",
+                "POST"
+            );
+            firm_form->add_field(FormFieldSpec{"tenancy_id", "Firm Tenancy ID", "text", "e.g. opus_accounting", true});
+            firm_form->add_field(FormFieldSpec{"display_name", "Firm / Practice Legal Name", "text", "e.g. Opus Accounting Pty Ltd", true});
+            firm_form->add_field(FormFieldSpec{"owner_username", "Firm Owner Username", "text", "e.g. james.opus", true});
+            firm_form->add_field(FormFieldSpec{"owner_full_name", "Firm Owner Full Name", "text", "e.g. James", true});
+            firm_form->add_field(FormFieldSpec{"owner_email", "Firm Owner Email Address", "email", "owner@practice.com.au", true});
+
+            tenancy_tab->add_child(std::make_shared< ModalButton >(
+                "+ Provision Firm Tenancy & Owner (.cai)",
+                firm_form,
+                "Provision Sealed Firm Tenancy",
+                "primary",
+                "DomainAdd"
+            ));
+        } else {
+            tenancy_tab->add_child(std::make_shared< AlertBanner >(
+                "info",
+                "Practice Client Sub-Tenancy Isolation",
+                "Create isolated Client Sub-Tenancies for client organisations. Operators inside a client tenancy cannot see other clients, while your firm retains delegated RBAC control."
+            ));
+
+            auto client_form = std::make_shared< ActionForm >(
+                "iam_create_client_tenancy_form",
+                "New Client Sub-Tenancy",
+                "/api/v1/tenancies",
+                "Create Client Sub-Tenancy",
+                "POST"
+            );
+            client_form->add_field(FormFieldSpec{"tenancy_id", "Client Tenancy ID", "text", "e.g. opus_client_smith", true});
+            client_form->add_field(FormFieldSpec{"display_name", "Client Business / Family Name", "text", "e.g. Smith Engineering Pty Ltd", true});
+
+            tenancy_tab->add_child(std::make_shared< ModalButton >(
+                "+ Create Client Sub-Tenancy",
+                client_form,
+                "Create Isolated Client Sub-Tenancy",
+                "primary",
+                "DomainAdd"
+            ));
+        }
+
+        auto t_grid = std::make_shared< DataGrid >(
+            "iam_tenancies_grid", "/api/v1/tenancies", ActionType::ApiCall_Active, "tenancy_id", true, false
+        );
+        t_grid->add_rich_column(GridColumnSpec{"tenancy_id",    "Tenancy ID",    "mono",    "165px"});
+        t_grid->add_rich_column(GridColumnSpec{"display_name",  "Organisation",  "text",    "auto"});
+        t_grid->add_rich_column(GridColumnSpec{"tenancy_tier",  "Tier",          "badge",   "105px"});
+        t_grid->add_rich_column(GridColumnSpec{"seat_count",    "Operators",     "mono",    "95px"});
+        t_grid->add_rich_column(GridColumnSpec{"sub_tenancies", "Sub-Tenancies", "mono",    "120px"});
+        t_grid->add_rich_column(GridColumnSpec{"privacy_state", "Privacy Lock",  "badge",   "175px"});
+        t_grid->add_rich_column(GridColumnSpec{"is_active",     "Active",        "boolean", "85px"});
+        if (is_root_owner) {
+            t_grid->add_row_action(GridRowAction{
+                "Re-Issue Owner .cai",
+                "/api/v1/tenancies/{tenancy_id}/reissue-owner-cai",
+                "POST",
+                "secondary",
+                true,
+                false,
+                "Administrator"
+            });
+        }
+        t_grid->add_row_action(GridRowAction{
+            "Toggle Suspend",
+            "/api/v1/tenancies/{tenancy_id}/toggle-status",
+            "POST",
+            "danger",
+            true,
+            false,
+            ""
+        });
+
+        tenancy_tab->add_child(t_grid);
+        root_tabs->add_tab(tenancy_tab);
+    }
+
+    // --------------------------------------------------------------------------
+    // TAB 2: SCOPED OPERATORS & RBAC
+    // --------------------------------------------------------------------------
+    if (can_manage_iam) {
+        auto users_tab = std::make_shared< TabPanel >("Operators & RBAC", "People");
+        users_tab->set_mobile_web_allowed(true);
+
+        auto prov_form = std::make_shared< ActionForm >(
+            "iam_provision_user_form",
+            "Operator Identity & Tenancy Scope",
+            "/api/v1/users",
+            "Mint .cai & Dispatch Welcome Email",
+            "POST"
+        );
+
+        FormFieldSpec tenancy_field;
+        tenancy_field.name             = "tenancy_id";
+        tenancy_field.label            = "Assign to Tenancy";
+        tenancy_field.type             = "select";
+        tenancy_field.required         = true;
+        tenancy_field.options_endpoint = "/api/v1/tenancies/options";
+        prov_form->add_field(tenancy_field);
+
+        prov_form->add_field(FormFieldSpec{"username", "Username", "text", "e.g. operator.name", true});
+        prov_form->add_field(FormFieldSpec{"full_name", "Full Name", "text", "Operator Full Name", true});
+        prov_form->add_field(FormFieldSpec{"email_address", "Email Address", "email", "operator@domain.com.au", true});
+
+        FormFieldSpec role_field;
+        role_field.name             = "role";
+        role_field.label            = "Zero-Trust Role";
+        role_field.type             = "select";
+        role_field.required         = true;
+        role_field.options_endpoint = "/api/v1/roles/assignable";
+        prov_form->add_field(role_field);
+
+        users_tab->add_child(std::make_shared< ModalButton >(
+            "+ Provision New Operator",
+            prov_form,
+            "Provision Scoped Zero-Trust Operator (.cai)",
+            "primary",
+            "PersonAdd"
+        ));
+
+        auto u_grid = std::make_shared< DataGrid >(
+            "iam_users_grid", "/api/v1/users", ActionType::ApiCall_Active, "user_id", true, true
+        );
+        u_grid->add_rich_column(GridColumnSpec{"username",           "Username",           "mono",     "145px"});
+        u_grid->add_rich_column(GridColumnSpec{"full_name",          "Full Name",          "text",     "170px"});
+        u_grid->add_rich_column(GridColumnSpec{"tenancy_id",         "Tenancy",            "badge",    "145px"});
+        u_grid->add_rich_column(GridColumnSpec{"role",               "Role",               "badge",    "125px"});
+        u_grid->add_rich_column(GridColumnSpec{"is_active",          "Active",             "boolean",  "80px"});
+        u_grid->add_rich_column(GridColumnSpec{"vpn_ip_address",     "Tunnel IP",          "mono",     "120px"});
+        u_grid->add_rich_column(GridColumnSpec{"last_login",         "Last Login",         "datetime", "160px"});
+        u_grid->add_rich_column(GridColumnSpec{"scrape_lock_reason", "Anti-Scrape Status", "text",     "auto"});
+
+        u_grid->add_row_action(GridRowAction{
+            "Clear Scrape Lock", "/api/v1/users/{user_id}/unlock-scrape", "POST", "secondary", true, false, ""
+        });
+        u_grid->add_row_action(GridRowAction{
+            "Delete", "/api/v1/users/{user_id}", "DELETE", "danger", true, false, ""
+        });
+
+        users_tab->add_child(u_grid);
+        root_tabs->add_tab(users_tab);
+    }
+
+    // --------------------------------------------------------------------------
+    // TAB 3: ENDPOINTS & TWO-QR MOBILE KEYCHAIN PAIRING (SCOPED)
+    // --------------------------------------------------------------------------
+    if (can_manage_iam) {
+        auto dev_tab = std::make_shared< TabPanel >("Endpoints & Mobile QR", "Devices");
+        dev_tab->set_mobile_web_allowed(true);
+
+        auto qr_stack = std::make_shared< StackPanel >("vertical", 16);
+        qr_stack->set_mobile_web_allowed(false);
+
+        auto qr_form = std::make_shared< ActionForm >(
+            "iam_mobile_qr_form",
+            "Generate Single-Use 5-Minute Pairing Session",
+            "/api/v1/devices/mobile-web/enrol",
+            "Mint WireGuard + mTLS Pairing QRs",
+            "POST"
+        );
+        qr_form->add_field(FormFieldSpec{"machine_name", "Device Label", "text", "e.g. James_iPad_Pro", true});
+        qr_form->add_field(FormFieldSpec{"username", "Target Operator Username (Blank = Self)", "text", "Optional username in your tenancy", false});
+
+        FormFieldSpec plat_field;
+        plat_field.name           = "target_platform";
+        plat_field.label          = "Mobile OS Keychain Format";
+        plat_field.type           = "select";
+        plat_field.required       = true;
+        plat_field.static_options = {
+            {"ios",     "iOS / iPadOS (.mobileconfig)"},
+            {"android", "Android (.p12 + Root CA)"}
+        };
+        qr_form->add_field(plat_field);
+
+        qr_stack->add_child(qr_form);
+        qr_stack->add_child(std::make_shared< QrCodeDisplay >(
+            "iam_qr_wireguard",
+            "Step 1: Scan in Official WireGuard App",
+            "/api/v1/devices/mobile-web/latest-qr",
+            "Activates split-tunnel Layer-3 peer",
+            0
+        ));
+
+        dev_tab->add_child(std::make_shared< ModalButton >(
+            "+ Pair Mobile / Tablet Browser (2-QR)",
+            qr_stack,
+            "Two-QR Hardware Keychain Enrolment",
+            "primary",
+            "QrCode"
+        ));
+
+        auto d_grid = std::make_shared< DataGrid >(
+            "iam_devices_grid", "/api/v1/devices", ActionType::ApiCall_Active, "device_id", true, true
+        );
+        d_grid->add_rich_column(GridColumnSpec{"machine_name",   "Endpoint",        "mono",     "180px"});
+        d_grid->add_rich_column(GridColumnSpec{"device_type",    "Scope",           "badge",    "115px"});
+        d_grid->add_rich_column(GridColumnSpec{"vpn_ip_address", "VPN IP",          "mono",     "125px"});
+        d_grid->add_rich_column(GridColumnSpec{"bound_users",    "Bound Operators", "text",     "200px"});
+        d_grid->add_rich_column(GridColumnSpec{"mtls_expires_at","mTLS Expiry",     "datetime", "175px"});
+        d_grid->add_rich_column(GridColumnSpec{"is_active",      "Active",          "boolean",  "85px"});
+        d_grid->add_row_action(GridRowAction{
+            "Emergency Revoke", "/api/v1/devices/{device_id}", "DELETE", "danger", true, true, ""
+        });
+
+        dev_tab->add_child(d_grid);
+        root_tabs->add_tab(dev_tab);
+    }
+
+    // --------------------------------------------------------------------------
+    // TAB 4: STATUTORY FORENSIC WARRANTS (STRICTLY ROOT SERVER OWNER ONLY)
+    // --------------------------------------------------------------------------
+    if (is_root_owner) {
+        auto war_tab = std::make_shared< TabPanel >("Forensic Access", "Gavel");
+        war_tab->set_mobile_web_allowed(false);
+
+        war_tab->add_child(std::make_shared< AlertBanner >(
+            "warning",
+            "Statutory Digital Warrant Intake (Tenancy-Scoped & Read-Only)",
+            "Cross-tenancy forensic extraction remains cryptographically blocked unless a judicial/statutory Warrant with a verified 64-hex PDF SHA-256 digest, target tenancy, and bounded expiry window (max 720h) is committed to the hash-chained audit ledger."
+        ));
+
+        auto w_form = std::make_shared< ActionForm >(
+            "iam_warrant_form",
+            "Statutory / Judicial Warrant Metadata",
+            "/api/v1/warrants",
+            "Commit Scoped Warrant to Hash-Chained Ledger",
+            "POST"
+        );
+        w_form->add_field(FormFieldSpec{"warrant_reference", "Court / Warrant Reference", "text", "e.g. SA-MAG-2026-00491", true});
+        w_form->add_field(FormFieldSpec{"issuing_authority", "Issuing Court / Authority", "text", "e.g. Magistrates Court of South Australia", true});
+        w_form->add_field(FormFieldSpec{"document_sha256", "Signed Warrant PDF SHA-256 (64 Hex)", "text", "64-character SHA-256 digest", true});
+
+        FormFieldSpec aud_field;
+        aud_field.name             = "target_user_id";
+        aud_field.label            = "Designated Read-Only Auditor Account";
+        aud_field.type             = "select";
+        aud_field.required         = true;
+        aud_field.options_endpoint = "/api/v1/warrants/auditor-options";
+        w_form->add_field(aud_field);
+
+        FormFieldSpec subj_ten_field;
+        subj_ten_field.name             = "subject_tenancy_id";
+        subj_ten_field.label            = "Subject Tenancy Under Warrant";
+        subj_ten_field.type             = "select";
+        subj_ten_field.required         = true;
+        subj_ten_field.options_endpoint = "/api/v1/warrants/tenancy-options";
+        w_form->add_field(subj_ten_field);
+
+        FormFieldSpec scope_field;
+        scope_field.name          = "subject_resource_scope";
+        scope_field.label         = "Resource Scope ('*' = Entire Subject Tenancy, or Specific Book/Resource ID)";
+        scope_field.type          = "text";
+        scope_field.default_value = "*";
+        scope_field.required      = true;
+        w_form->add_field(scope_field);
+
+        w_form->add_field(FormFieldSpec{"allowed_route_prefix", "Scoped Route Prefix", "text", "e.g. /api/osl", true});
+
+        FormFieldSpec hrs_field;
+        hrs_field.name          = "valid_hours";
+        hrs_field.label         = "Extraction Window Duration (Hours, 1..720)";
+        hrs_field.type          = "number";
+        hrs_field.default_value = "24";
+        hrs_field.required      = true;
+        w_form->add_field(hrs_field);
+
+        war_tab->add_child(std::make_shared< ModalButton >(
+            "+ Register Scoped Warrant",
+            w_form,
+            "Authorise Scoped Warrant Extraction Window",
+            "primary",
+            "DocumentLock"
+        ));
+
+        auto w_grid = std::make_shared< DataGrid >(
+            "iam_warrants_grid", "/api/v1/warrants", ActionType::ApiCall_Active, "warrant_id", true, true
+        );
+        w_grid->add_rich_column(GridColumnSpec{"warrant_reference",      "Reference",      "mono",     "155px"});
+        w_grid->add_rich_column(GridColumnSpec{"issuing_authority",      "Authority",      "text",     "185px"});
+        w_grid->add_rich_column(GridColumnSpec{"target_username",        "Auditor",        "mono",     "120px"});
+        w_grid->add_rich_column(GridColumnSpec{"subject_tenancy_id",     "Subject Tenancy","badge",    "140px"});
+        w_grid->add_rich_column(GridColumnSpec{"subject_resource_scope", "Scope",          "mono",     "110px"});
+        w_grid->add_rich_column(GridColumnSpec{"allowed_route_prefix",   "Route Prefix",   "mono",     "130px"});
+        w_grid->add_rich_column(GridColumnSpec{"valid_until",            "Expires",        "datetime", "165px"});
+        w_grid->add_rich_column(GridColumnSpec{"is_revoked",             "Revoked",        "boolean",  "80px"});
+        w_grid->add_row_action(GridRowAction{
+            "Revoke Warrant", "/api/v1/warrants/{warrant_id}", "DELETE", "danger", true, false, ""
+        });
+
+        war_tab->add_child(w_grid);
+        root_tabs->add_tab(war_tab);
+    }
+
+    // --------------------------------------------------------------------------
+    // TAB 5: SHA-256 HASH-CHAINED SECURITY AUDIT LEDGER (SCOPED)
+    // --------------------------------------------------------------------------
+    auto audit_tab = std::make_shared< TabPanel >("Security Audit Chain", "ShieldCheckmark");
+    audit_tab->set_mobile_web_allowed(true);
+
+    auto a_grid = std::make_shared< DataGrid >(
+        "iam_audit_grid", "/api/v1/audit-log", ActionType::ApiCall_Silent, "audit_id", true, true
+    );
+    a_grid->add_rich_column(GridColumnSpec{"audit_id",          "#",             "mono",     "65px"});
+    a_grid->add_rich_column(GridColumnSpec{"event_time",        "Timestamp",     "datetime", "165px"});
+    a_grid->add_rich_column(GridColumnSpec{"event_category",    "Category",      "badge",    "175px"});
+    a_grid->add_rich_column(GridColumnSpec{"actor_username",    "Actor",         "mono",     "125px"});
+    a_grid->add_rich_column(GridColumnSpec{"actor_tenancy_id",  "Tenancy",       "badge",    "125px"});
+    a_grid->add_rich_column(GridColumnSpec{"warrant_reference", "Warrant",       "mono",     "130px"});
+    a_grid->add_rich_column(GridColumnSpec{"detail",            "Event Detail",  "text",     "auto"});
+    a_grid->add_rich_column(GridColumnSpec{"entry_hash",        "SHA-256 Chain", "mono",     "150px"});
+    audit_tab->add_child(a_grid);
+    root_tabs->add_tab(audit_tab);
+
+    AppLayout admin_app("admin_identity", "Administration Control Panel", "ShieldPerson");
+    admin_app.set_mobile_web_allowed(true);
+    admin_app.set_root(root_tabs);
+
+    nlohmann::json manifest = admin_app.to_json();
+    manifest["engine_protected"]  = true;
+    manifest["source_generated"]  = true;
+
+    // Graft live RBAC / administration sub-menu TabPanels registered by running apps/
+    if (can_manage_iam && !dynamic_admin_tabs.empty() &&
+        manifest.contains("layout") && manifest["layout"].contains("children") &&
+        manifest["layout"]["children"].is_array()) {
+        auto& tab_arr = manifest["layout"]["children"];
+        // Insert right after 'Operators & RBAC' so app RBAC menus sit directly beside IAM
+        std::size_t insert_idx = std::min< std::size_t >(2U, tab_arr.size());
+        for (const auto& ext : dynamic_admin_tabs) {
+            if (!ext.tab_panel_json.is_object() || ext.tab_panel_json.value("type", "") != "TabPanel") {
+                continue;
+            }
+            nlohmann::json grafted = ext.tab_panel_json;
+            grafted["metadata"]["grafted_from_app"] = ext.owner_app_id;
+            tab_arr.insert(tab_arr.begin() + static_cast< std::ptrdiff_t >(insert_idx), std::move(grafted));
+            ++insert_idx;
+        }
+    }
+
+    return manifest;
+}
+
+bool sync_generated_admin_manifest_to_disk(
+    const std::vector< DynamicAdminTabSpec >& dynamic_admin_tabs) {
+    CTS::DB::CallerIdentityScope canonical_owner{};
+    canonical_owner.username        = "SYSTEM";
+    canonical_owner.role            = "Administrator";
+    canonical_owner.tenancy_id      = "root";
+    canonical_owner.tenancy_tier    = "ROOT";
+    canonical_owner.is_server_owner = true;
+
+    const nlohmann::json generated =
+        build_dynamic_admin_control_panel_json(canonical_owner, dynamic_admin_tabs);
+
+    const std::string apps_dir_path = get_engine_config().config_dir + "/sdui_apps.d";
+    if (::mkdir(apps_dir_path.c_str(), 0750) == -1 && errno != EEXIST) {
+        CTS_LOG_WARN("CTS-SDUI-ADMIN", std::string("mkdir(sdui_apps.d) warning: ") + std::strerror(errno));
+    }
+
+    int dir_fd = ::open(apps_dir_path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dir_fd == -1) {
+        CTS_LOG_WARN("CTS-SDUI-ADMIN", std::string("open(sdui_apps.d) skipped: ") + std::strerror(errno));
+        return false;
+    }
+
+    // Respect explicit WYSIWYG custom_override if an operator saved custom styling
+    nlohmann::json existing_doc;
+    int check_fd = ::openat(dir_fd, "admin_provision.json", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (check_fd != -1) {
+        ::close(check_fd);
+        if (read_json_at_dirfd(dir_fd, "admin_provision.json", existing_doc) &&
+            existing_doc.value("custom_override", false)) {
+            ::close(dir_fd);
+            CTS_DEBUG_TRACE("CTS-SDUI-ADMIN", "Preserving WYSIWYG custom_override on admin_provision.json.");
+            return true;
+        }
+    }
+
+    const uint64_t seq = g_sdui_tmp_seq.fetch_add(1) + 1;
+    const std::string tmp_name =
+        ".sdui.admin_provision.tmp." + std::to_string(::getpid()) + "." + std::to_string(seq);
+
+    int tmp_fd = ::openat(dir_fd, tmp_name.c_str(),
+                          O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0640);
+    if (tmp_fd == -1) {
+        CTS_LOG_ERROR("CTS-SDUI-ADMIN", std::string("openat(temp admin_provision) failed: ") + std::strerror(errno));
+        ::close(dir_fd);
+        return false;
+    }
+
+    const std::string formatted = generated.dump(4) + "\n";
+    if (!write_all_sdui_fd(tmp_fd, formatted) || ::fsync(tmp_fd) != 0) {
+        ::close(tmp_fd);
+        ::unlinkat(dir_fd, tmp_name.c_str(), 0);
+        ::close(dir_fd);
+        return false;
+    }
+    ::close(tmp_fd);
+
+    if (::renameat(dir_fd, tmp_name.c_str(), dir_fd, "admin_provision.json") != 0) {
+        CTS_LOG_ERROR("CTS-SDUI-ADMIN", std::string("renameat(admin_provision.json) failed: ") + std::strerror(errno));
+        ::unlinkat(dir_fd, tmp_name.c_str(), 0);
+        ::close(dir_fd);
+        return false;
+    }
+    ::fsync(dir_fd);
+    ::close(dir_fd);
+    return true;
+}
 
 // ==============================================================================
 // DASHBOARD WORKSPACE AGGREGATOR
 // ==============================================================================
-bool build_filtered_dashboard_json(std::string_view caller_role,
+bool build_filtered_dashboard_json(const CTS::DB::CallerIdentityScope& caller,
                                    std::string_view caller_device_type,
                                    const std::unordered_set< std::string >& active_app_ids,
+                                   const std::vector< DynamicAdminTabSpec >& dynamic_admin_tabs,
                                    std::string& out_json) {
     const EngineConfig& cfg = get_engine_config();
-    CTS_DEBUG_TRACE("CTS-SDUI", "Aggregating SDUI dashboard for role=" + std::string(caller_role) +
+    CTS_DEBUG_TRACE("CTS-SDUI", "Aggregating SDUI dashboard for user=" + caller.username +
+                                " role=" + caller.role +
+                                " tenancy=" + caller.tenancy_id +
                                 " device_type=" + std::string(caller_device_type));
 
     int cfg_dir_fd = ::open(cfg.config_dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
@@ -1104,7 +1708,20 @@ bool build_filtered_dashboard_json(std::string_view caller_role,
     payload["copyright"]           = std::string(kVendorName);
     payload["license"]             = std::string(kEngineLicense);
     payload["active_device_scope"] = std::string(caller_device_type);
+    payload["active_tenancy_id"]   = caller.tenancy_id;
+    payload["active_tenancy_tier"] = caller.tenancy_tier;
     payload["apps"]                = nlohmann::json::array();
+
+    // 1. Mount C++20 source-generated Administration Control Panel for authorised roles
+    if (caller.is_admin_or_tenant_admin() || caller.role == "Auditor") {
+        nlohmann::json admin_manifest =
+            build_dynamic_admin_control_panel_json(caller, dynamic_admin_tabs);
+        if (surface_permits_node(admin_manifest, caller_device_type, true) &&
+            admin_manifest.contains("layout") &&
+            prune_component_node(admin_manifest["layout"], caller.role, caller_device_type)) {
+            payload["apps"].push_back(std::move(admin_manifest));
+        }
+    }
 
     int apps_dir_fd = ::openat(cfg_dir_fd, "sdui_apps.d", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     ::close(cfg_dir_fd);
@@ -1129,13 +1746,21 @@ bool build_filtered_dashboard_json(std::string_view caller_role,
     const std::vector< std::string > filenames = list_sorted_json_files(apps_dir.get());
 
     for (const auto& fname : filenames) {
+        if (fname == "admin_provision.json" || fname == "admin_identity.json") {
+            // Already injected dynamically from C++ source above
+            continue;
+        }
+
         nlohmann::json app_json;
         if (!read_json_at_dirfd(anchored_fd, fname.c_str(), app_json)) {
             continue;
         }
 
-        // Only serve engine_protected core modules OR currently running registered app containers
         const std::string app_id  = app_json.value("app_id", "");
+        if (app_id == "admin_identity") {
+            continue;
+        }
+
         const bool is_engine_core = app_json.value("engine_protected", false);
         if (!is_engine_core && active_app_ids.find(app_id) == active_app_ids.end()) {
             CTS_DEBUG_TRACE("CTS-SDUI", "Skipping SDUI manifest '" + fname +
@@ -1143,7 +1768,7 @@ bool build_filtered_dashboard_json(std::string_view caller_role,
             continue;
         }
 
-        if (!role_permits_node(app_json, caller_role) ||
+        if (!role_permits_node(app_json, caller.role) ||
             !surface_permits_node(app_json, caller_device_type, true) ||
             !endpoints_are_safe(app_json)) {
             CTS_DEBUG_TRACE("CTS-SDUI", "Pruned SDUI app manifest '" + fname + "' for caller scope.");
@@ -1151,7 +1776,7 @@ bool build_filtered_dashboard_json(std::string_view caller_role,
         }
 
         if (app_json.contains("layout") && app_json["layout"].is_object()) {
-            if (!prune_component_node(app_json["layout"], caller_role, caller_device_type)) {
+            if (!prune_component_node(app_json["layout"], caller.role, caller_device_type)) {
                 CTS_DEBUG_TRACE("CTS-SDUI", "Pruned SDUI app '" + fname + "' (empty layout after pruning).");
                 continue;
             }
@@ -1167,7 +1792,7 @@ bool build_filtered_dashboard_json(std::string_view caller_role,
 }
 
 // ==============================================================================
-// PER-USER EXTENSION TAB AGGREGATOR (Fixes Cross-User Extension Leak)
+// PER-USER EXTENSION TAB AGGREGATOR
 // ==============================================================================
 bool build_filtered_user_extensions_json(std::string_view target_user_id,
                                          std::string_view caller_role,
@@ -1234,131 +1859,14 @@ bool build_filtered_user_extensions_json(std::string_view target_user_id,
     return true;
 }
 
-namespace {
-
-std::atomic< uint64_t > g_sdui_tmp_seq{0};
-
-// Strict CWE-20 allow-list of all 24 Master SDUI primitives (+ AccordionSection)
-bool is_valid_sdui_component_type(std::string_view comp_type) noexcept {
-    static constexpr std::array< std::string_view, 25 > kAllowedTypes = {
-        "StackPanel", "GridPanel", "SplitView", "Card", "TabPanel",
-        "TabControl", "Accordion", "AccordionSection", "TextBlock",
-        "AlertBanner", "StatCard", "DataGrid", "KeyValueList", "TreeView",
-        "TimelineFeed", "ChartWidget", "ActionForm", "Button", "ModalButton",
-        "ConfirmButton", "SearchFilterBar", "MediaStreamTile",
-        "DocumentViewer", "TerminalSession", "QrCodeDisplay"
-    };
-    for (std::string_view allowed : kAllowedTypes) {
-        if (comp_type == allowed) {
-            return true;
-        }
-    }
-    return false;
-}
-
-bool validate_component_tree_recursive(const nlohmann::json& node,
-                                       int current_depth,
-                                       int max_depth,
-                                       std::string& out_error) {
-    if (current_depth > max_depth) {
-        out_error = "SDUI layout exceeds maximum nesting depth (" + std::to_string(max_depth) + ")";
-        return false;
-    }
-    if (!node.is_object()) {
-        out_error = "SDUI component node must be a JSON object";
-        return false;
-    }
-
-    const std::string comp_type = node.value("type", "");
-    if (!is_valid_sdui_component_type(comp_type)) {
-        out_error = "Unsupported or disallowed SDUI component type: '" + comp_type + "'";
-        return false;
-    }
-
-    if (node.contains("requires_role") && node["requires_role"].is_string()) {
-        const std::string role = node["requires_role"].get< std::string >();
-        if (!role.empty() && !Validate::is_valid_role(role)) {
-            out_error = "Invalid requires_role value in component '" + comp_type + "'";
-            return false;
-        }
-    }
-
-    // Optional point-and-click builder node_id allow-list check
-    if (node.contains("node_id") && node["node_id"].is_string()) {
-        const std::string nid = node["node_id"].get< std::string >();
-        if (!nid.empty() && !Validate::is_valid_app_id(nid)) {
-            out_error = "Invalid node_id format on component '" + comp_type + "'";
-            return false;
-        }
-    }
-
-    if (!endpoints_are_safe(node)) {
-        out_error = "Component '" + comp_type + "' contains a non-relative or unsafe endpoint";
-        return false;
-    }
-
-    // Validate nested ModalButton content
-    if (node.contains("properties") && node["properties"].is_object()) {
-        const auto& props = node["properties"];
-        if (props.contains("form") && !props["form"].is_null()) {
-            if (!validate_component_tree_recursive(props["form"], current_depth + 1, max_depth, out_error)) {
-                return false;
-            }
-        }
-        if (props.contains("row_actions") && props["row_actions"].is_array()) {
-            for (const auto& act : props["row_actions"]) {
-                if (!act.is_object() || !endpoints_are_safe(act)) {
-                    out_error = "DataGrid row_action failed CWE-20 endpoint validation";
-                    return false;
-                }
-            }
-        }
-    }
-
-    // Validate recursive children
-    if (node.contains("children") && !node["children"].is_null()) {
-        if (node["children"].is_array()) {
-            for (const auto& child : node["children"]) {
-                if (!validate_component_tree_recursive(child, current_depth + 1, max_depth, out_error)) {
-                    return false;
-                }
-            }
-        } else if (node["children"].is_object()) {
-            if (!validate_component_tree_recursive(node["children"], current_depth + 1, max_depth, out_error)) {
-                return false;
-            }
-        } else {
-            out_error = "Component 'children' property must be an array, object, or null";
-            return false;
-        }
-    }
-
-    return true;
-}
-
-bool write_all_sdui_fd(int fd, std::string_view data) {
-    std::size_t written = 0;
-    while (written < data.size()) {
-        ssize_t n = ::write(fd, data.data() + written, data.size() - written);
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            CTS_LOG_ERROR("CTS-SDUI", std::string("write() failed: ") + std::strerror(errno));
-            return false;
-        }
-        written += static_cast< std::size_t >(n);
-    }
-    return true;
-}
-
-} // namespace
-
+// ==============================================================================
+// SDUI CATALOGUE, VALIDATORS & NETWORK-ISOLATED LAYOUT STUDIO ENDPOINT HELPERS
+// ==============================================================================
 std::string get_component_catalogue_schema_json() {
-    CTS_DEBUG_TRACE("CTS-SDUI", "Serialising Master SDUI Component Catalogue schema for Layout Builder.");
+    CTS_DEBUG_TRACE("CTS-SDUI", "Serialising Master SDUI Component Catalogue schema for Layout Studio.");
 
     nlohmann::json schema;
-    schema["schema_version"] = 2;
+    schema["schema_version"] = 3;
     schema["vendor"]         = std::string(kSduiVendorTag);
     schema["copyright"]      = std::string(kVendorName);
     schema["license"]        = std::string(kEngineLicense);
@@ -1372,7 +1880,13 @@ std::string get_component_catalogue_schema_json() {
         "toggle", "readonly", "file_upload"
     };
     schema["roles"] = {
-        "Administrator", "Operator", "Auditor", "User"
+        "Administrator", "TenantAdmin", "Operator", "Auditor", "User"
+    };
+    schema["wysiwyg_design_mode_contract"] = {
+        {"node_id",              "Unique node identifier [A-Za-z0-9_.:-]{1,96}"},
+        {"design_mode",          "Boolean flag enabling click-to-select hit-testing and muting live form/button mutations"},
+        {"design_selected",      "Boolean flag drawing an active gold highlight border around the selected widget"},
+        {"design_select_action", "Relative POST endpoint receiving {\"node_id\":\"...\",\"component_type\":\"...\"}"}
     };
 
     schema["components"] = nlohmann::json::array({
@@ -1403,6 +1917,13 @@ std::string get_component_catalogue_schema_json() {
     });
 
     return schema.dump(4);
+}
+
+bool validate_sdui_component_node(const nlohmann::json& node,
+                                  std::string& out_error,
+                                  int max_depth) {
+    const int safe_depth = (max_depth < 1 || max_depth > 32) ? 18 : max_depth;
+    return validate_component_tree_recursive(node, 1, safe_depth, out_error);
 }
 
 bool validate_sdui_app_manifest(const nlohmann::json& manifest,
@@ -1438,8 +1959,86 @@ bool validate_sdui_app_manifest(const nlohmann::json& manifest,
         return false;
     }
 
-    const int safe_depth = (max_depth < 1 || max_depth > 32) ? 16 : max_depth;
+    const int safe_depth = (max_depth < 1 || max_depth > 32) ? 18 : max_depth;
     return validate_component_tree_recursive(manifest["layout"], 1, safe_depth, out_error);
+}
+
+bool list_sdui_app_manifests_json(std::string& out_json) {
+    const std::string apps_dir_path = get_engine_config().config_dir + "/sdui_apps.d";
+    nlohmann::json list = nlohmann::json::array();
+
+    int dir_fd = ::open(apps_dir_path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dir_fd == -1) {
+        if (errno == ENOENT) {
+            out_json = "[]";
+            return true;
+        }
+        CTS_LOG_ERROR("CTS-SDUI", std::string("open(sdui_apps.d) failed: ") + std::strerror(errno));
+        return false;
+    }
+
+    DirPtr dirp(::fdopendir(dir_fd));
+    if (!dirp) {
+        ::close(dir_fd);
+        return false;
+    }
+
+    const int anchored_fd = ::dirfd(dirp.get());
+    for (const auto& fname : list_sorted_json_files(dirp.get())) {
+        nlohmann::json doc;
+        if (!read_json_at_dirfd(anchored_fd, fname.c_str(), doc)) {
+            continue;
+        }
+        const std::string stem = fname.substr(0, fname.size() - 5);
+        list.push_back({
+            {"file_stem",        stem},
+            {"app_id",           doc.value("app_id", stem)},
+            {"title",            doc.value("title", stem)},
+            {"icon",             doc.value("icon", "Apps")},
+            {"requires_role",    doc.value("requires_role", "")},
+            {"engine_protected", doc.value("engine_protected", false)},
+            {"source_generated", doc.value("source_generated", false)}
+        });
+    }
+
+    out_json = nlohmann::json({
+        {"status",    "SUCCESS"},
+        {"manifests", list},
+        {"vendor",    std::string(kVendorName)}
+    }).dump();
+    return true;
+}
+
+bool read_sdui_app_manifest_json(std::string_view app_id,
+                                 std::string& out_json,
+                                 std::string& out_error) {
+    if (!Validate::is_valid_app_id(app_id)) {
+        out_error = "Invalid app_id format";
+        return false;
+    }
+
+    const std::string apps_dir_path = get_engine_config().config_dir + "/sdui_apps.d";
+    int dir_fd = ::open(apps_dir_path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dir_fd == -1) {
+        out_error = std::string("open(sdui_apps.d) failed: ") + std::strerror(errno);
+        return false;
+    }
+
+    const std::string primary_file = std::string(app_id) + ".json";
+    nlohmann::json doc;
+    bool ok = read_json_at_dirfd(dir_fd, primary_file.c_str(), doc);
+    if (!ok && app_id == "admin_identity") {
+        ok = read_json_at_dirfd(dir_fd, "admin_provision.json", doc);
+    }
+    ::close(dir_fd);
+
+    if (!ok) {
+        out_error = "Requested SDUI manifest not found in sdui_apps.d";
+        return false;
+    }
+
+    out_json = doc.dump(4);
+    return true;
 }
 
 bool save_sdui_app_manifest_atomic(std::string_view app_id,
@@ -1475,12 +2074,16 @@ bool save_sdui_app_manifest_atomic(std::string_view app_id,
         return false;
     }
 
-    // Stamp Cel-Tech-Serv Pty Ltd AGPLv3 attribution markers
     parsed["vendor"]    = std::string(kSduiVendorTag);
     parsed["copyright"] = std::string(kVendorName);
     parsed["license"]   = std::string(kEngineLicense);
 
     const std::string apps_dir_path = get_engine_config().config_dir + "/sdui_apps.d";
+    if (::mkdir(apps_dir_path.c_str(), 0750) == -1 && errno != EEXIST) {
+        out_error = std::string("mkdir(sdui_apps.d) failed: ") + std::strerror(errno);
+        return false;
+    }
+
     int dir_fd = ::open(apps_dir_path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (dir_fd == -1) {
         out_error = std::string("open(sdui_apps.d) failed: ") + std::strerror(errno);
@@ -1488,10 +2091,9 @@ bool save_sdui_app_manifest_atomic(std::string_view app_id,
         return false;
     }
 
-    const std::string target_filename = std::string(app_id) + ".json";
+    const std::string target_filename =
+        (app_id == "admin_identity") ? "admin_provision.json" : (std::string(app_id) + ".json");
 
-    // Protect hardcoded ZTE core manifests (e.g. admin_provision.json) from
-    // accidental overwrites unless explicitly overridden by an Administrator.
     nlohmann::json existing_json;
     int existing_fd = ::openat(dir_fd, target_filename.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (existing_fd != -1) {
@@ -1499,12 +2101,13 @@ bool save_sdui_app_manifest_atomic(std::string_view app_id,
         if (read_json_at_dirfd(dir_fd, target_filename.c_str(), existing_json)) {
             if (existing_json.value("engine_protected", false) && !allow_engine_override) {
                 ::close(dir_fd);
-                out_error = "Target manifest is engine_protected and cannot be overwritten without explicit override";
+                out_error = "Target manifest is engine_protected and requires X-CTS-Engine-Override";
                 CTS_LOG_WARN("CTS-SDUI", out_error);
                 return false;
             }
             if (existing_json.value("engine_protected", false)) {
                 parsed["engine_protected"] = true;
+                parsed["custom_override"]  = true;
             }
         }
     } else if (errno != ENOENT) {
@@ -1518,10 +2121,8 @@ bool save_sdui_app_manifest_atomic(std::string_view app_id,
     const std::string tmp_name =
         ".sdui." + std::string(app_id) + ".tmp." + std::to_string(::getpid()) + "." + std::to_string(seq);
 
-    int tmp_fd = ::openat(dir_fd,
-                          tmp_name.c_str(),
-                          O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
-                          0640);
+    int tmp_fd = ::openat(dir_fd, tmp_name.c_str(),
+                          O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0640);
     if (tmp_fd == -1) {
         out_error = std::string("openat(temp SDUI manifest) failed: ") + std::strerror(errno);
         ::close(dir_fd);
@@ -1554,6 +2155,9 @@ bool save_sdui_app_manifest_atomic(std::string_view app_id,
     CTS_LOG_INFO("CTS-SDUI", "Atomically persisted validated SDUI layout: " + target_filename);
     return true;
 }
+// ==============================================================================
+// [LANDMARK END: SECTION_SDUI_SERVER_LOADER_DYNAMIC_ADMIN_AND_STUDIO]
+// ==============================================================================
 
 } // namespace SDUI
 } // namespace CTS

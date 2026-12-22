@@ -26,17 +26,21 @@ namespace Plugin {
 
 // ==============================================================================
 // SECTION 1: AUTHENTICATED CALLER & HTTP ENVELOPE TYPES FOR COMPILED PLUGINS
-// Decouples plugins/*.cpp from cpp-httplib internals while enforcing RBAC,
-// mobile_web surface policy, and mTLS channel-bound Dual-TTL sessions.
 // ==============================================================================
 struct CallerContext {
     std::string user_id{};
     std::string username{};
     std::string role{};
+    std::string tenancy_id{"root"};
+    std::string parent_tenancy_id{};
+    std::string tenancy_tier{"ROOT"};
+    bool is_server_owner{false};
     std::string device_id{};
     std::string device_type{};         // "desktop", "mobile", or "mobile_web"
     std::string bound_cert_sha256{};
     std::string warrant_reference{};
+    std::string warrant_subject_tenancy{};
+    std::string warrant_resource_scope{};
 };
 
 struct PluginRequest {
@@ -66,14 +70,14 @@ using PluginHandler = std::function< PluginResponse(const PluginRequest&, const 
 // SECTION 2: PLUGIN ENDPOINT DECLARATION & SELF-REGISTRATION BUILDER
 // ==============================================================================
 struct PluginEndpoint {
-    std::string method{};                        // "GET", "POST", "PUT", "DELETE"
-    std::string path_display{};                  // Human/SDK route, e.g. "/api/v1/plugins/diag/status"
-    std::string path_regex{};                    // Optional regex with capture groups; empty = exact match
-    std::string summary{};                       // Concise description shown in single-curl discovery
-    std::vector< std::string > allowed_roles{};  // Empty = any authenticated role; Administrator always permitted
-    bool mobile_web_allowed{false};              // Default-deny for limited mobile_web browsers
-    std::string request_schema{};                // Optional JSON/query input hints for developers
-    std::string response_schema{};               // Optional JSON output example for developers
+    std::string method{};
+    std::string path_display{};
+    std::string path_regex{};
+    std::string summary{};
+    std::vector< std::string > allowed_roles{};
+    bool mobile_web_allowed{false};
+    std::string request_schema{};
+    std::string response_schema{};
     PluginHandler handler{};
 };
 
@@ -127,20 +131,18 @@ struct ActiveAppRouteDoc {
     bool mobile_web_allowed{false};
     std::vector< std::string > mobile_web_methods{};
     std::vector< std::string > mobile_web_prefixes{};
+    std::size_t admin_tab_count{0};
+    std::string layout_api_prefix{};
 };
 
 using SessionResolverFn = std::function< bool(const httplib::Request&, CallerContext&) >;
 
-// Validates all compiled-in plugins against CWE-20 rules, protects reserved core
-// routes from shadowing, mounts handlers onto Plane B, and populates discovery.
 bool initialise_and_mount_plugins(httplib::Server& mtls_svr,
                                   const SessionResolverFn& session_resolver,
                                   const std::function< void() >& bump_state_fn);
 
-// Prevents external AF_UNIX apps/ containers from shadowing compiled-in plugin paths
 bool conflicts_with_plugin_route(std::string_view candidate_prefix) noexcept;
 
-// Generates the live REST API catalogue (JSON or aligned plain-text table)
 bool build_api_discovery_payload(const std::vector< ActiveAppRouteDoc >& active_apps,
                                  std::string_view format_query,
                                  std::string_view source_filter,

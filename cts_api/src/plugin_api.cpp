@@ -107,7 +107,7 @@ bool is_safe_plugin_display_path(std::string_view p) noexcept {
 }
 
 bool shadows_reserved_core_route(std::string_view p) noexcept {
-    static constexpr std::array< std::string_view, 12 > kCoreNamespaces = {
+    static constexpr std::array< std::string_view, 14 > kCoreNamespaces = {
         "/api/discovery",
         "/api/v1/discovery",
         "/api/v1/state",
@@ -115,6 +115,8 @@ bool shadows_reserved_core_route(std::string_view p) noexcept {
         "/api/v1/bootstrap",
         "/api/v1/auth",
         "/api/v1/sdui",
+        "/api/v1/tenancies",
+        "/api/v1/roles",
         "/api/v1/users",
         "/api/v1/devices",
         "/api/v1/warrants",
@@ -171,17 +173,17 @@ std::string format_roles_csv(const std::vector< std::string >& roles, bool requi
 
 // ==============================================================================
 // [LANDMARK START: SECTION_3_CORE_ENDPOINT_SPEC]
-// BUILT-IN ZTE CORE ENDPOINT SPECIFICATION TABLE
+// BUILT-IN ZTE CORE ENDPOINT SPECIFICATION TABLE (MULTI-TENANT & STUDIO READY)
 // ==============================================================================
 std::vector< EndpointCatalogueEntry > build_core_endpoint_catalogue() {
     return {
         {"core", "Plane A (HTTP)", "GET", "/health",
          "Unauthenticated container liveness probe.", false, {}, true, "", "{\"status\":\"online\"}"},
         {"core", "Plane A (HTTP)", "GET", "/api/discovery",
-         "Single-curl live REST API, SDUI primitive, AF_UNIX app & plugin blueprint (WireGuard/local only).",
+         "Single-curl live REST API, Multi-Tenancy, Warrant, SDUI primitive & WYSIWYG Studio blueprint (WireGuard/local only).",
          false, {}, false, "?format=json|text&source=all|core|plugins|apps", "{\"endpoints\":[...],\"sdui_master_catalogue\":{...}}"},
         {"core", "Plane A (HTTP)", "POST", "/claim",
-         "Factory OOBE Master Administrator handover; seals Schema v3 .cai and permanently locks factory bootstrap.",
+         "Factory OOBE Master Server Owner handover; seals Schema v3 .cai and permanently locks factory bootstrap.",
          false, {}, false, "{\"pin\":\"6-digit\",\"username\":\"...\",\"pass\":\"...\"}", "{\"status\":\"success\",\"cai_payload\":\"<base64>\"}"},
         {"core", "Plane A (HTTP)", "POST", "/user-claim",
          "One-time PIN-unlocked web operator .cai onboarding.",
@@ -197,100 +199,111 @@ std::vector< EndpointCatalogueEntry > build_core_endpoint_catalogue() {
          "Zero-storage RAM-only SDUI mobile/tablet mTLS browser workspace.",
          false, {}, true, "", "text/html"},
         {"core", "Plane B (mTLS 1.3)", "POST", "/api/v1/bootstrap/device-handover",
-         "Exchanges ephemeral Jail .cai mTLS identity + ECDSA P-256 CSR for a permanent hardware-pinned device certificate and trusted 10.13.13.x IP.",
+         "Exchanges ephemeral Jail .cai mTLS identity + ECDSA P-256 CSR for a permanent hardware-pinned device certificate.",
          false, {}, false, "{\"username\",\"pin\",\"public_key\",\"csr_pem\",\"machine_name\",\"device_type\"}",
          "{\"DeviceID\",\"AssignedIP\",\"SignedClientCertPEM\",\"RootCACertPEM\"}"},
         {"core", "Plane B (mTLS 1.3)", "POST", "/api/v1/auth/login",
-         "Authenticates an enrolled operator over permanent mTLS and issues a channel-bound Dual-TTL Bearer token.",
+         "Authenticates an enrolled operator over permanent mTLS and issues a channel-bound Dual-TTL Bearer token with tenancy scope.",
          false, {}, true, "{\"username\":\"...\",\"password\":\"...\"}",
-         "{\"token\":\"<64-hex>\",\"user_id\",\"role\",\"idle_ttl_seconds\",\"must_change_password\"}"},
+         "{\"token\":\"<64-hex>\",\"user_id\",\"role\",\"tenancy_id\",\"tenancy_tier\",\"is_server_owner\",\"idle_ttl_seconds\"}"},
         {"core", "Plane B (mTLS 1.3)", "POST", "/api/v1/auth/logout",
          "Destroys the caller's active RAM-only Bearer session immediately.",
          true, {}, true, "{}", "{\"status\":\"logged_out\"}"},
-        {"core", "Plane B (mTLS 1.3)", "POST", "/api/v1/auth/request-reset",
-         "Dispatches a time-limited 6-digit password reset PIN via STARTTLS SMTP.",
-         false, {}, true, "{\"identifier\":\"username_or_email\"}", "{\"status\":\"dispatched_if_valid\"}"},
-        {"core", "Plane B (mTLS 1.3)", "POST", "/api/v1/auth/confirm-reset",
-         "Completes password reset with 6-digit token and purges existing sessions.",
-         false, {}, true, "{\"username\",\"reset_token\",\"new_password\"}", "{\"status\":\"success\"}"},
         {"core", "Plane B (mTLS 1.3)", "GET", "/api/v1/state",
          "Silent monotonic state version poll (does not roll the Dual-TTL idle auto-logout timer).",
          true, {}, true, "", "{\"state_version\":1}"},
+
+        {"core", "Plane B (mTLS 1.3)", "GET", "/api/v1/tenancies",
+         "Lists tenancies visible to caller (Server Owner sees Firm seat counts ONLY; Firm Owner sees firm + client sub-tenancies).",
+         true, {"Administrator", "TenantAdmin"}, true, "", "[{\"tenancy_id\",\"display_name\",\"seat_count\",\"privacy_state\",...}]"},
+        {"core", "Plane B (mTLS 1.3)", "GET", "/api/v1/tenancies/options",
+         "Returns dropdown options of tenancies into which caller may provision new operators.",
+         true, {"Administrator", "TenantAdmin"}, true, "", "[{\"value\":\"...\",\"label\":\"...\"}]"},
+        {"core", "Plane B (mTLS 1.3)", "POST", "/api/v1/tenancies",
+         "Creates an isolated Client Sub-Tenancy under a Firm Owner (or empty Firm Tenancy under Server Owner).",
+         true, {"Administrator", "TenantAdmin"}, false, "{\"tenancy_id\",\"display_name\"}", "{\"status\":\"success\"}"},
+        {"core", "Plane B (mTLS 1.3)", "POST", "/api/v1/tenancies/provision-firm",
+         "Atomic Server-Owner provisioning: creates a sealed FIRM tenancy and emails its Firm Owner TenantAdmin .cai vault.",
+         true, {"Administrator"}, false, "{\"tenancy_id\",\"display_name\",\"owner_username\",\"owner_full_name\",\"owner_email\"}", "{\"status\":\"success\"}"},
+        {"core", "Plane B (mTLS 1.3)", "POST", "/api/v1/tenancies/{tenancy_id}/reissue-owner-cai",
+         "Re-mints and emails a fresh Firm Owner .cai + 6-digit PIN ONLY while 0 hardware endpoints have completed handover.",
+         true, {"Administrator"}, false, "{}", "{\"status\":\"success\"}"},
+         {"core", "Plane B (mTLS 1.3)", "POST", "/api/v1/tenancies/{tenancy_id}/toggle-status",
+         "Suspends or reactivates a subordinate tenancy and immediately syncs WireGuard Layer-3 peer eviction.",
+         true, {"Administrator", "TenantAdmin"}, false, "{}", "{\"status\":\"success\"}"},
+        {"core", "Plane B (mTLS 1.3)", "GET", "/api/v1/roles/assignable",
+         "Returns role dropdown options assignable by the caller's clearance tier.",
+         true, {"Administrator", "TenantAdmin"}, true, "", "[{\"value\":\"...\",\"label\":\"...\"}]"},
+
         {"core", "Plane B (mTLS 1.3)", "GET", "/api/v1/sdui/dashboard",
-         "Returns role- and surface-pruned SDUI workspace JSON across engine core and active registered apps.",
+         "Returns tenancy-, role-, and surface-pruned SDUI workspace JSON including source-generated Control Panel & grafted app RBAC tabs.",
          true, {}, true, "", "{\"branding\":{...},\"apps\":[...]}"},
         {"core", "Plane B (mTLS 1.3)", "GET", "/api/v1/sdui/catalogue",
-         "Returns the machine-readable schema for all 24 Master SDUI primitives.",
-         true, {"Administrator", "Operator"}, true, "", "{\"schema_version\":2,\"components\":[...]}"},
+         "Returns Schema v3 catalogue of all 24 Master SDUI primitives and WYSIWYG design_mode hit-test properties.",
+         true, {"Administrator", "TenantAdmin", "Operator"}, true, "", "{\"schema_version\":3,\"components\":[...]}"},
+        {"core", "Plane B (mTLS 1.3)", "GET", "/api/v1/sdui/layouts",
+         "Network-isolated SDUI manifest list (engine sdui_apps.d/ + active registered apps declaring layout_api_prefix).",
+         true, {"Administrator"}, false, "", "{\"manifests\":[...],\"app_layout_providers\":[...]}"},
+        {"core", "Plane B (mTLS 1.3)", "GET", "/api/v1/sdui/layouts/{app_id}",
+         "Reads a single engine SDUI manifest JSON over mTLS for WYSIWYG editing (zero shared filesystem mounts).",
+         true, {"Administrator"}, false, "", "{ <AppLayout JSON> }"},
         {"core", "Plane B (mTLS 1.3)", "PUT", "/api/v1/sdui/layouts/{app_id}",
          "Validates (CWE-20) and atomically persists an SDUI layout manifest into sdui_apps.d/.",
          true, {"Administrator"}, false, "SDUI AppLayout JSON", "{\"status\":\"success\"}"},
+
         {"core", "Plane B (mTLS 1.3)", "GET", "/api/v1/users",
-         "Lists operators, tunnel IPs, and anti-scraping quarantine status.",
-         true, {"Administrator", "Auditor"}, true, "", "[{\"user_id\",\"username\",\"role\",...}]"},
+         "Lists operators strictly within caller's tenancy boundary (Server Owner is blind to sealed Firm/Client users).",
+         true, {"Administrator", "TenantAdmin", "Auditor"}, true, "", "[{\"user_id\",\"username\",\"tenancy_id\",\"role\",...}]"},
         {"core", "Plane B (mTLS 1.3)", "POST", "/api/v1/users",
-         "Provisions a new operator, seals a Schema v3 .cai vault, and emails onboarding credentials.",
-         true, {"Administrator"}, false, "{\"username\",\"full_name\",\"email_address\",\"role\"}", "{\"status\":\"success\"}"},
+         "Provisions a scoped operator inside an authorised tenancy, seals a Schema v3 .cai vault, and emails credentials.",
+         true, {"Administrator", "TenantAdmin"}, false, "{\"tenancy_id\",\"username\",\"full_name\",\"email_address\",\"role\"}", "{\"status\":\"success\"}"},
         {"core", "Plane B (mTLS 1.3)", "PUT", "/api/v1/users/{user_id}",
-         "Updates operator full name, role, or avatar path.",
-         true, {"Administrator"}, false, "{\"full_name\",\"role\"}", "{\"status\":\"success\"}"},
+         "Updates operator full name or role strictly within caller's tenancy scope.",
+         true, {"Administrator", "TenantAdmin"}, false, "{\"full_name\",\"role\"}", "{\"status\":\"success\"}"},
         {"core", "Plane B (mTLS 1.3)", "PUT", "/api/v1/users/{user_id}/status",
-         "Activates or suspends an operator and syncs WireGuard peer access.",
-         true, {"Administrator"}, true, "{\"is_active\":true}", "{\"status\":\"success\"}"},
+         "Activates or suspends a scoped operator and syncs WireGuard peer access.",
+         true, {"Administrator", "TenantAdmin"}, true, "{\"is_active\":true}", "{\"status\":\"success\"}"},
         {"core", "Plane B (mTLS 1.3)", "DELETE", "/api/v1/users/{user_id}",
-         "Permanently deletes an operator and cleans up orphaned endpoints.",
-         true, {"Administrator"}, false, "", "{\"status\":\"success\"}"},
-        {"core", "Plane B (mTLS 1.3)", "POST", "/api/v1/users/{user_id}/unlock-scrape",
-         "Clears an anti-scraping circuit-breaker quarantine lock on an operator.",
-         true, {"Administrator"}, false, "{}", "{\"status\":\"success\"}"},
-        {"core", "Plane B (mTLS 1.3)", "PUT", "/api/v1/users/{id_or_username}/password",
-         "Rotates password for self (or another operator if Desktop Administrator).",
-         true, {}, true, "{\"new_password\":\"8..128 chars\"}", "{\"status\":\"success\"}"},
-        {"core", "Plane B (mTLS 1.3)", "GET", "/api/v1/users/{id_or_username}/avatar",
-         "Streams verified PNG/JPEG operator profile avatar.",
-         true, {}, true, "", "image/png or image/jpeg"},
-        {"core", "Plane B (mTLS 1.3)", "POST", "/api/v1/users/{id_or_username}/avatar",
-         "Uploads operator PNG/JPEG avatar (accepts raw binary, multipart/form-data, or JSON base64 up to 5 MiB).",
-         true, {}, true, "Raw PNG/JPEG, multipart file, or {\"avatar_base64\":\"...\"}", "{\"status\":\"success\"}"},
-        {"core", "Plane B (mTLS 1.3)", "GET", "/api/v1/users/{user_id}/extensions",
-         "Loads per-user SDUI extension tabs pruned for caller role and surface.",
-         true, {}, true, "", "{\"type\":\"TabControl\",\"children\":[...]}"},
+         "Permanently deletes a scoped operator and cleans up orphaned endpoints.",
+         true, {"Administrator", "TenantAdmin"}, false, "", "{\"status\":\"success\"}"},
         {"core", "Plane B (mTLS 1.3)", "GET", "/api/v1/users/{username}/entitlements",
-         "Federates entitlement queries across all active registered apps/ containers.",
-         true, {"Administrator"}, true, "", "{\"status\":\"SUCCESS\",\"entitlements\":[...]}"},
+         "Federates entitlement queries across active apps/ containers for a target operator inside caller's tenancy scope.",
+         true, {"Administrator", "TenantAdmin"}, true, "", "{\"status\":\"SUCCESS\",\"entitlements\":[...]}"},
         {"core", "Plane B (mTLS 1.3)", "PUT", "/api/v1/users/{username}/entitlements/{app_id}",
-         "Routes per-app entitlement updates to the owning active app container.",
-         true, {"Administrator"}, false, "App-specific JSON", "{\"status\":\"success\"}"},
+         "Routes scoped entitlement updates to the owning active app container with verified X-CTS-Tenancy-* headers.",
+         true, {"Administrator", "TenantAdmin"}, false, "{\"has_access\":true}", "{\"status\":\"success\"}"},
+
         {"core", "Plane B (mTLS 1.3)", "GET", "/api/v1/devices",
-         "Lists hardware-pinned WireGuard + mTLS endpoints and bound operators.",
-         true, {"Administrator"}, true, "", "[{\"device_id\",\"machine_name\",\"vpn_ip_address\",...}]"},
+         "Lists hardware-pinned endpoints bound strictly to caller's visible tenancy scope.",
+         true, {"Administrator", "TenantAdmin"}, true, "", "[{\"device_id\",\"machine_name\",\"vpn_ip_address\",...}]"},
         {"core", "Plane B (mTLS 1.3)", "DELETE", "/api/v1/devices/{device_id}",
-         "Revokes an endpoint mTLS certificate and evicts its WireGuard peer immediately.",
-         true, {"Administrator"}, true, "", "{\"status\":\"success\"}"},
+         "Revokes a scoped endpoint mTLS certificate and evicts its WireGuard peer immediately.",
+         true, {"Administrator", "TenantAdmin"}, true, "", "{\"status\":\"success\"}"},
         {"core", "Plane B (mTLS 1.3)", "POST", "/api/v1/devices/mobile-web/enrol",
-         "Mints a 5-minute single-use 2-QR WireGuard + hardware keychain mobile pairing session.",
-         true, {"Administrator"}, false, "{\"machine_name\",\"target_platform\":\"ios|android\"}",
+         "Mints a 5-minute single-use 2-QR WireGuard + hardware keychain pairing session for an operator in caller's tenancy scope.",
+         true, {"Administrator", "TenantAdmin"}, false, "{\"machine_name\",\"username\",\"target_platform\":\"ios|android\"}",
          "{\"keychain_unlock_pin\",\"qr1_wireguard_config\",\"qr2_keychain_url\"}"},
-        {"core", "Plane B (mTLS 1.3)", "GET", "/api/v1/devices/mobile-web/latest-qr",
-         "Fetches the active ephemeral 2-QR pairing payload for desktop QrCodeDisplay.",
-         true, {"Administrator"}, false, "", "{\"qr1_wireguard_config\",...}"},
+
         {"core", "Plane B (mTLS 1.3)", "GET", "/api/v1/warrants",
-         "Lists statutory scoped Warrant authorisations.",
-         true, {"Administrator"}, false, "", "[{\"warrant_id\",\"warrant_reference\",...}]"},
+         "Lists statutory scoped Digital Warrant authorisations (Root Server Owner only).",
+         true, {"Administrator"}, false, "", "[{\"warrant_id\",\"subject_tenancy_id\",\"subject_resource_scope\",...}]"},
+        {"core", "Plane B (mTLS 1.3)", "GET", "/api/v1/warrants/auditor-options",
+         "Lists active read-only root Auditor accounts eligible for Digital Warrant extraction.",
+         true, {"Administrator"}, false, "", "[{\"value\":\"<uuid>\",\"label\":\"...\"}]"},
+        {"core", "Plane B (mTLS 1.3)", "GET", "/api/v1/warrants/tenancy-options",
+         "Lists metadata-only tenancy IDs for Digital Warrant scoping.",
+         true, {"Administrator"}, false, "", "[{\"value\":\"<tenancy_id>\",\"label\":\"...\"}]"},
         {"core", "Plane B (mTLS 1.3)", "POST", "/api/v1/warrants",
-         "Commits a scoped Warrant (with signed PDF SHA-256) to the hash-chained audit ledger.",
+         "Commits a tenancy-scoped Digital Warrant (64-hex PDF SHA-256, max 720h, GET-only Auditor) to the hash-chained audit ledger.",
          true, {"Administrator"}, false,
-         "{\"warrant_reference\",\"issuing_authority\",\"document_sha256\",\"target_user_id\",\"allowed_route_prefix\",\"valid_hours\"}",
+         "{\"warrant_reference\",\"issuing_authority\",\"document_sha256\",\"target_user_id\",\"subject_tenancy_id\",\"subject_resource_scope\",\"allowed_route_prefix\",\"valid_hours\"}",
          "{\"status\":\"success\"}"},
         {"core", "Plane B (mTLS 1.3)", "DELETE", "/api/v1/warrants/{warrant_id}",
-         "Revokes an active Warrant authorisation window immediately.",
+         "Revokes an active Digital Warrant authorisation window immediately.",
          true, {"Administrator"}, false, "", "{\"status\":\"success\"}"},
         {"core", "Plane B (mTLS 1.3)", "GET", "/api/v1/audit-log",
-         "Returns the most recent 250 SHA-256 hash-chained security audit ledger entries.",
-         true, {"Administrator", "Auditor"}, true, "", "[{\"audit_id\",\"entry_hash\",...}]"},
-        {"core", "Plane B (mTLS 1.3)", "POST", "/api/v1/admin/provision",
-         "Unlocks a one-time 6-digit web onboarding PIN and emails the invited operator.",
-         true, {"Administrator"}, false, "{\"username\",\"email\"}", "{\"status\":\"success\"}"}
+         "Returns tenancy-scoped SHA-256 hash-chained security audit ledger entries.",
+         true, {"Administrator", "TenantAdmin", "Auditor"}, true, "", "[{\"audit_id\",\"actor_tenancy_id\",\"entry_hash\",...}]"}
     };
 }
 // ==============================================================================
@@ -632,21 +645,24 @@ bool build_api_discovery_payload(const std::vector< ActiveAppRouteDoc >& active_
             << "                                         communicating strictly via REST + AF_UNIX route registration.\n"
             << "  * plugins/ (Compiled-In C++20)       : Drop *.cpp into top-level plugins/ using CTS_REGISTER_PLUGIN(...)\n"
             << "                                         to add native Plane B endpoints without editing core engine files.\n\n"
-            << "[2. AUTHENTICATION & TRAFFIC COP PROXIED HEADERS]\n"
+            << "[2. AUTHENTICATION, MULTI-TENANCY PRIVACY & TRAFFIC COP PROXIED HEADERS]\n"
             << "  * Client -> Engine : Authorization: Bearer <64-char-hex> | X-CTS-Silent-Poll: true (skips idle TTL roll)\n"
             << "  * Engine -> Client : X-CTS-TTL-Remaining: <seconds> | Codes: AUTO_LOGOUT_TTL_EXPIRED, ANTISCRAPE_QUARANTINE_TRIPPED\n"
-            << "  * Engine -> apps/  : Traffic Cop verifies mTLS 1.3 + Bearer + Anti-Scrape, then forwards HTTP with:\n"
-            << "                       Authorization, Content-Type, X-CTS-User, X-CTS-User-Id, X-CTS-Role,\n"
-            << "                       X-CTS-Device-Type (desktop|mobile|mobile_web), and X-CTS-Warrant-Ref (if active).\n\n"
-            << "[3. EXTERNAL apps/ CONTAINER AF_UNIX REGISTRATION & UPSTREAM CONTRACT]\n"
+            << "  * Engine -> apps/  : Traffic Cop verifies mTLS 1.3 + Bearer + Anti-Scrape + Warrant Read-Only Lock, then forwards:\n"
+            << "                       Authorization, Content-Type, X-CTS-User, X-CTS-User-Id, X-CTS-Role (Administrator|TenantAdmin|Operator|Auditor|User),\n"
+            << "                       X-CTS-Tenancy-Id, X-CTS-Parent-Tenancy-Id, X-CTS-Tenancy-Tier (ROOT|FIRM|CLIENT),\n"
+            << "                       X-CTS-Server-Owner (true|false), X-CTS-Device-Type (desktop|mobile|mobile_web),\n"
+            << "                       and (when active GET Warrant) X-CTS-Warrant-Ref, X-CTS-Warrant-Tenancy, X-CTS-Warrant-Scope.\n\n"
+            << "[3. EXTERNAL apps/ CONTAINER AF_UNIX REGISTRATION, ADMIN RBAC TABS & STUDIO CONTRACT]\n"
             << "  * Docker Wiring    : Join external network 'cts_master_network' and mount host './data/app_ipc:" << cfg.app_ipc_dir << "'.\n"
+            << "                       NEVER mount another container's config/database volumes (preserves strict AGPLv3 process boundary).\n"
             << "  * AF_UNIX Socket   : Send newline-terminated JSON over SOCK_STREAM to '" << cfg.app_registry_socket << "':\n"
             << "    Register Payload : {\"op\":\"register_app\",\"app_id\":\"my_app\",\"prefix\":\"/api/myapp\",\n"
             << "                        \"upstream_host\":\"172.22.0.50\",\"upstream_port\":8090,\"health_endpoint\":\"/health\",\n"
-            << "                        \"managed_apps\":[\"my_app\"],\"mobile_web_allowed\":false,\n"
-            << "                        \"mobile_web_methods\":[\"GET\"],\"mobile_web_prefixes\":[\"/api/myapp/read\"],\n"
+            << "                        \"managed_apps\":[\"my_app\"],\"layout_api_prefix\":\"/api/myapp/sdui/layouts\",\n"
+            << "                        \"admin_tabs\":[ <optional TabPanel JSON array grafted into Administration Control Panel> ],\n"
             << "                        \"sdui_manifest\":{ <optional AppLayout JSON validated & saved to sdui_apps.d/> }}\n"
-            << "    Deregister (Stop): {\"op\":\"deregister_app\",\"app_id\":\"my_app\"}\n"
+            << "    Deregister (Stop): {\"op\":\"deregister_app\",\"app_id\":\"my_app\"}\n\n"
             << "  * Upstream Routes Engine Calls On Your App Container:\n"
             << "    1. GET {health_endpoint}                      -> Must return HTTP 2xx (probed every "
             << cfg.app_health_interval_sec << "s, timeout " << cfg.app_health_timeout_sec << "s, evicted after "
@@ -753,7 +769,12 @@ bool build_api_discovery_payload(const std::vector< ActiveAppRouteDoc >& active_
         {"bearer_header",         "Authorization: Bearer <64-hex-token>"},
         {"silent_poll_header",    "X-CTS-Silent-Poll: true"},
         {"ttl_response_header",   "X-CTS-TTL-Remaining"},
-        {"proxied_app_headers",   {"X-CTS-User", "X-CTS-User-Id", "X-CTS-Role", "X-CTS-Device-Type", "X-CTS-Warrant-Ref"}},
+        {"proxied_app_headers", {
+            "X-CTS-User", "X-CTS-User-Id", "X-CTS-Role",
+            "X-CTS-Tenancy-Id", "X-CTS-Parent-Tenancy-Id", "X-CTS-Tenancy-Tier",
+            "X-CTS-Server-Owner", "X-CTS-Device-Type",
+            "X-CTS-Warrant-Ref", "X-CTS-Warrant-Tenancy", "X-CTS-Warrant-Scope"
+        }},
         {"error_codes",           {"AUTO_LOGOUT_TTL_EXPIRED", "ANTISCRAPE_QUARANTINE_TRIPPED"}}
     };
     root["app_container_ipc_contract"] = {
@@ -836,7 +857,9 @@ bool build_api_discovery_payload(const std::vector< ActiveAppRouteDoc >& active_
                 {"managed_apps",        a.managed_apps},
                 {"mobile_web_allowed",  a.mobile_web_allowed},
                 {"mobile_web_methods",  a.mobile_web_methods},
-                {"mobile_web_prefixes", a.mobile_web_prefixes}
+                {"mobile_web_prefixes", a.mobile_web_prefixes},
+                {"admin_tab_count",     a.admin_tab_count},
+                {"layout_api_prefix",   a.layout_api_prefix}
             });
         }
     }

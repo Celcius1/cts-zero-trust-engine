@@ -157,13 +157,17 @@ void log_event(LogLevel level, std::string_view component, std::string_view mess
 #define CTS_LOG_FATAL(comp, msg_expr) ::CTS::log_event(::CTS::LogLevel::Fatal, (comp), (msg_expr))
 
 // ------------------------------------------------------------------------------
-// CWE-20 STRICT ALLOW-LIST INPUT VALIDATORS
+// [LANDMARK START: SECTION_VALIDATE_DECLARATIONS]
+// CWE-20 STRICT ALLOW-LIST INPUT VALIDATORS (MULTI-TENANT & WARRANT SCOPE)
 // ------------------------------------------------------------------------------
 namespace Validate {
     std::string trim_ascii(std::string_view sv);
     bool is_valid_uuid(std::string_view input) noexcept;
     bool is_valid_username(std::string_view input) noexcept;
     bool is_valid_role(std::string_view input) noexcept;
+    bool is_valid_tenancy_id(std::string_view input) noexcept;
+    bool is_valid_tenancy_tier(std::string_view input) noexcept;
+    bool is_valid_resource_scope(std::string_view input) noexcept;
     bool is_valid_email(std::string_view input) noexcept;
     bool is_valid_full_name(std::string_view input) noexcept;
     bool is_valid_six_digit_pin(std::string_view input) noexcept;
@@ -177,6 +181,7 @@ namespace Validate {
     bool is_valid_warrant_ref(std::string_view input) noexcept;
     bool is_valid_ipv4(std::string_view input) noexcept;
 } // namespace Validate
+// [LANDMARK END: SECTION_VALIDATE_DECLARATIONS]
 
 // ------------------------------------------------------------------------------
 // SOVEREIGN INTERNAL mTLS PKI ENGINE (ECDSA P-256 / OpenSSL 3.0)
