@@ -283,6 +283,45 @@ std::vector< EndpointCatalogueEntry > build_core_endpoint_catalogue() {
          "Mints a 5-minute single-use 2-QR WireGuard + hardware keychain pairing session for an operator in caller's tenancy scope.",
          true, {"Administrator", "TenantAdmin"}, false, "{\"machine_name\",\"username\",\"target_platform\":\"ios|android\"}",
          "{\"keychain_unlock_pin\",\"qr1_wireguard_config\",\"qr2_keychain_url\"}"},
+        {"core", "Plane B (mTLS 1.3)", "POST", "/api/v1/devices/attest-pin",
+         "Machine-mTLS Vault Schema v4 upgrade attestation; signs endpoint identity & Root CA/WireGuard pins with ZTE Authority Ed25519 key.",
+         false, {}, false, "{}",
+         "{\"status\":\"ok\",\"DeviceID\",\"AssignedIP\",\"AuthorityEd25519PublicKey\",\"AuthorityPinSignature\"}"},
+        {"core", "Plane B (mTLS 1.3)", "POST", "/api/v1/devices/{device_id}/unlock-token",
+         "Mints a single-use stateless Ed25519 CTSU4 vault unlock / decommission token for an endpoint in caller's tenancy scope.",
+         true, {"Administrator", "TenantAdmin"}, false, "{\"ttl_seconds\":900}",
+         "{\"status\":\"success\",\"device_id\",\"machine_name\",\"expires_unix\",\"unlock_token\":\"CTSU4.<payload>.<sig>\"}"},
+
+        {"core", "Plane B (mTLS 1.3)", "GET", "/api/v1/endpoints/health",
+         "Machine-mTLS liveness probe for the universal ZTE CTST binary TLV endpoint mux subsystem.",
+         false, {}, false, "", "{\"status\":\"online\",\"subsystem\":\"zte_endpoint_mux\",\"proto\":\"cts_tlv_v1\"}"},
+        {"core", "Plane B (mTLS 1.3)", "POST", "/api/v1/endpoints/heartbeat",
+         "Machine-mTLS hardware endpoint posture, OS/architecture, and uptime heartbeat ingestion.",
+         false, {}, false, "{\"device_id\",\"machine_name\",\"os_description\",\"architecture\",\"daemon_version\",\"uptime_ms\"}",
+         "{\"status\":\"ok\",\"pinned\":true}"},
+        {"core", "Plane B (mTLS 1.3)", "GET", "/api/v1/endpoints/mux",
+         "Persistent Machine-mTLS chunked CTST binary TLV downlink stream pushing low-latency control & E2EE session offers to endpoints.",
+         false, {}, false, "", "application/octet-stream (CTST 16-byte big-endian TLV stream)"},
+        {"core", "Plane B (mTLS 1.3)", "POST", "/api/v1/endpoints/mux",
+         "Machine-mTLS CTST binary TLV uplink receiver for KeepalivePong, SessionAccept/Reject, RelayCipher, and AppCommandReply frames.",
+         false, {}, false, "application/octet-stream (CTST TLV frames)", "{\"status\":\"ok\",\"frames\":1}"},
+        {"core", "Plane B (mTLS 1.3)", "GET", "/api/v1/endpoints",
+         "Lists tenancy- and Digital-Warrant-scoped hardware endpoints with LIVE-TLV mux presence and last verified E2EE link posture.",
+         true, {"Administrator", "TenantAdmin", "Operator", "Auditor"}, false, "",
+         "{\"rows\":[{\"device_id\",\"machine_name\",\"vpn_ip_address\",\"mux_mode\",\"is_online\",\"last_e2ee_status\",...}]}"},
+        {"core", "Plane B (mTLS 1.3)", "POST", "/api/v1/endpoints/sessions/open",
+         "Brokers an ephemeral X25519 + ChaCha20-Poly1305 E2EE session to a scoped endpoint over direct WireGuard TCP or server-blind TLV relay.",
+         true, {"Administrator", "TenantAdmin", "Operator"}, false,
+         "{\"target_device_id\",\"session_kind\",\"operator_x25519_pub\",\"operator_vpn_ip\",\"operator_direct_port\"}",
+         "{\"status\":\"accepted\",\"session_id\",\"transport_mode\":\"direct_wg|server_relay\",\"target_x25519_pub\"}"},
+        {"core", "Plane B (mTLS 1.3)", "POST", "/api/v1/endpoints/sessions/{session_id}/relay",
+         "Server-blind ChaCha20-Poly1305 ciphertext relay fallback when peer-to-peer WireGuard TCP is blocked between endpoints.",
+         true, {"Administrator", "TenantAdmin", "Operator"}, false,
+         "application/octet-stream (sealed AEAD packet)", "application/octet-stream (sealed AEAD reply)"},
+        {"core", "Plane B (mTLS 1.3)", "POST", "/api/v1/endpoints/sessions/{session_id}/close",
+         "Closes an active E2EE endpoint session and commits verified SAS / transport link telemetry to the hash-chained audit ledger.",
+         true, {"Administrator", "TenantAdmin", "Operator"}, false,
+         "{\"target_device_id\",\"summary\"}", "{\"status\":\"closed\"}"},
 
         {"core", "Plane B (mTLS 1.3)", "GET", "/api/v1/warrants",
          "Lists statutory scoped Digital Warrant authorisations (Root Server Owner only).",
@@ -659,10 +698,15 @@ bool build_api_discovery_payload(const std::vector< ActiveAppRouteDoc >& active_
             << "  * AF_UNIX Socket   : Send newline-terminated JSON over SOCK_STREAM to '" << cfg.app_registry_socket << "':\n"
             << "    Register Payload : {\"op\":\"register_app\",\"app_id\":\"my_app\",\"prefix\":\"/api/myapp\",\n"
             << "                        \"upstream_host\":\"172.22.0.50\",\"upstream_port\":8090,\"health_endpoint\":\"/health\",\n"
-            << "                        \"managed_apps\":[\"my_app\"],\"layout_api_prefix\":\"/api/myapp/sdui/layouts\",\n"
+            << "                        \"managed_apps\":[\"my_app\"],\"layout_api_prefix\":\"/api/myapp/sdui\",,\n"
+            << "                        \"machine_mtls_prefixes\":[\"/api/myapp/device-hook\"],\n"
             << "                        \"admin_tabs\":[ <optional TabPanel JSON array grafted into Administration Control Panel> ],\n"
             << "                        \"sdui_manifest\":{ <optional AppLayout JSON validated & saved to sdui_apps.d/> }}\n"
-            << "    Deregister (Stop): {\"op\":\"deregister_app\",\"app_id\":\"my_app\"}\n\n"
+            << "    Deregister (Stop): {\"op\":\"deregister_app\",\"app_id\":\"my_app\"}\n"
+            << "    List Endpoints   : {\"op\":\"endpoint_list_scoped\",\"app_id\":\"my_app\",\"actor\":\"<X-CTS-User>\",\n"
+            << "                        \"auth_header\":\"<Authorization>\",\"route_path\":\"/api/myapp/nodes\"}\n"
+            << "    Push TLV Command : {\"op\":\"endpoint_push_tlv\",\"app_id\":\"my_app\",\"actor\":\"<X-CTS-User>\",\n"
+            << "                        \"auth_header\":\"<Authorization>\",\"device_id\":\"<uuid>\",\"command\":\"cmd_id\",\"args\":{}}\n\n"
             << "  * Upstream Routes Engine Calls On Your App Container:\n"
             << "    1. GET {health_endpoint}                      -> Must return HTTP 2xx (probed every "
             << cfg.app_health_interval_sec << "s, timeout " << cfg.app_health_timeout_sec << "s, evicted after "
@@ -795,6 +839,22 @@ bool build_api_discovery_payload(const std::vector< ActiveAppRouteDoc >& active_
             {"sdui_manifest",       "Optional inline AppLayout JSON object atomically persisted to sdui_apps.d/<app_id>.json"}
         }},
         {"deregister_op", {{"op", "deregister_app"}, {"app_id", "example_app"}}},
+        {"endpoint_list_scoped_op", {
+            {"op",          "endpoint_list_scoped"},
+            {"app_id",      "example_app"},
+            {"actor",       "<X-CTS-User>"},
+            {"auth_header", "Bearer <64-hex>"},
+            {"route_path",  "/api/example/nodes"}
+        }},
+        {"endpoint_push_tlv_op", {
+            {"op",          "endpoint_push_tlv"},
+            {"app_id",      "example_app"},
+            {"actor",       "<X-CTS-User>"},
+            {"auth_header", "Bearer <64-hex>"},
+            {"device_id",   "<target-device-uuid>"},
+            {"command",     "command_slug"},
+            {"args",        nlohmann::json::object()}
+        }},
         {"upstream_endpoints_called_by_engine", {
             {"health_probe", {
                 {"method",               "GET"},
