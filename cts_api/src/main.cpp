@@ -7,6 +7,7 @@
 // and derivative works in accordance with AGPLv3 Section 7.
 // ==============================================================================
 
+#include "poll.h"
 #include "db_engine.hpp"
 #include "emailer.hpp"
 #include "httplib.h"
@@ -14,6 +15,8 @@
 #include "sdui.hpp"
 #include "zero_trust_engine.hpp"
 #include "plugin_api.hpp"
+#include "vault_attestation.hpp"
+#include "endpoint_mux_broker.hpp"
 
 #include "algorithm"
 #include "array"
@@ -132,6 +135,7 @@ struct RouteTarget {
     bool mobile_web_allowed{false};
     std::vector< std::string > mobile_web_methods;
     std::vector< std::string > mobile_web_prefixes;
+    std::vector< std::string > machine_mtls_prefixes;
     std::string layout_api_prefix{};
     std::vector< nlohmann::json > admin_tabs{};
     int consecutive_failures{0};
@@ -176,17 +180,18 @@ bool persist_active_gateway_routes_locked() {
 
     for (const auto& [pfx, rt] : g_gateway_routes) {
         root["routes"].push_back({
-            {"app_id",              rt.app_id},
-            {"prefix",              pfx},
-            {"upstream_host",       rt.host},
-            {"upstream_port",       rt.port},
-            {"health_endpoint",     rt.health_endpoint},
-            {"managed_apps",        rt.managed_apps},
-            {"mobile_web_allowed",  rt.mobile_web_allowed},
-            {"mobile_web_methods",  rt.mobile_web_methods},
-            {"mobile_web_prefixes", rt.mobile_web_prefixes},
-            {"layout_api_prefix",   rt.layout_api_prefix},
-            {"admin_tabs",          rt.admin_tabs}
+            {"app_id",                rt.app_id},
+            {"prefix",                pfx},
+            {"upstream_host",         rt.host},
+            {"upstream_port",         rt.port},
+            {"health_endpoint",       rt.health_endpoint},
+            {"managed_apps",          rt.managed_apps},
+            {"mobile_web_allowed",    rt.mobile_web_allowed},
+            {"mobile_web_methods",    rt.mobile_web_methods},
+            {"mobile_web_prefixes",   rt.mobile_web_prefixes},
+            {"machine_mtls_prefixes", rt.machine_mtls_prefixes},
+            {"layout_api_prefix",     rt.layout_api_prefix},
+            {"admin_tabs",            rt.admin_tabs}
         });
     }
 
@@ -329,11 +334,18 @@ void initialise_gateway_routes_on_boot() {
                         }
                     }
                     if (route.contains("mobile_web_prefixes") && route["mobile_web_prefixes"].is_array()) {
-                        for (const auto& p : route["mobile_web_prefixes"]) {
-                            if (p.is_string()) rt.mobile_web_prefixes.push_back(p.get< std::string >());
+                    for (const auto& p : route["mobile_web_prefixes"]) {
+                        if (p.is_string()) rt.mobile_web_prefixes.push_back(p.get< std::string >());
+                    }
+                }
+                if (route.contains("machine_mtls_prefixes") && route["machine_mtls_prefixes"].is_array()) {
+                    for (const auto& p : route["machine_mtls_prefixes"]) {
+                        if (p.is_string() && p.get< std::string >().starts_with(rt.prefix)) {
+                            rt.machine_mtls_prefixes.push_back(p.get< std::string >());
                         }
                     }
-                    if (route.contains("admin_tabs") && route["admin_tabs"].is_array()) {
+                }
+                if (route.contains("admin_tabs") && route["admin_tabs"].is_array()) {
                         for (const auto& tab : route["admin_tabs"]) {
                             std::string tab_err;
                             if (tab.is_object() && tab.value("type", "") == "TabPanel" &&
@@ -564,13 +576,122 @@ nlohmann::json handle_app_registry_packet(const std::string& raw_payload) {
             return {{"status", "ok"}, {"upstream", parsed}};
         }
 
-        return {{"status", "error"}, {"error", "Unsupported Studio layout provider"}};
-    }
-    // ==========================================================================
-    // [LANDMARK END: SECTION_2_STUDIO_LAYOUT_IPC_BUS]
-    // ==========================================================================
+return {{"status", "error"}, {"error", "Unsupported Studio layout provider"}};
+}
+// ==========================================================================
+// [LANDMARK END: SECTION_2_STUDIO_LAYOUT_IPC_BUS]
+// ==========================================================================
 
-    const std::string app_id = req.value("app_id", "");
+// ==========================================================================
+// [LANDMARK START: SECTION_2B_ZTE_ENDPOINT_ENGINE_IPC_BUS]
+// Universal AF_UNIX Endpoint Telemetry & Binary TLV Command Bus for Apps.
+// Any registered sovereign app (OSSC, OSVMS, OSIM, OSJM) queries tenancy-
+// scoped live endpoints or pushes authenticated TLV commands via ZTE.
+// ==========================================================================
+if (op == "endpoint_list_scoped" || op == "endpoint_push_tlv") {
+    const std::string caller_app = req.value("app_id", "");
+    const std::string auth_hdr   = req.value("auth_header", "");
+    const std::string actor      = req.value("actor", "");
+
+    if (!CTS::Validate::is_valid_app_id(caller_app) ||
+        !auth_hdr.starts_with("Bearer ") || auth_hdr.size() != 71 ||
+        !CTS::Validate::is_valid_username(actor)) {
+        return {{"status", "error"}, {"error", "Missing or invalid app_id, actor, or Bearer credentials on Endpoint IPC"}};
+    }
+
+    const std::string token = auth_hdr.substr(7);
+    if (!CTS::Validate::is_valid_sha256_hex(token)) {
+        return {{"status", "error"}, {"error", "Bearer token failed CWE-20 SHA-256 format check"}};
+    }
+
+    SessionData verified_sess{};
+    {
+        std::lock_guard< std::mutex > slock(g_session_mutex);
+        const auto sit = g_active_sessions.find(token);
+        const auto now = std::chrono::steady_clock::now();
+        if (sit == g_active_sessions.end() ||
+            now > sit->second.idle_expiry ||
+            now > sit->second.hard_expiry ||
+            sit->second.username != actor) {
+            return {{"status", "error"}, {"error", "Operator session expired or unverified"}};
+        }
+        verified_sess = sit->second;
+    }
+
+    CTS::DB::ActiveWarrantContext wctx{};
+    const std::string probe_route = req.value("route_path", "/api/" + caller_app);
+    const bool has_warrant =
+        (op == "endpoint_list_scoped") &&
+        CTS::DB::check_active_warrant_context(verified_sess.username, probe_route, wctx);
+
+    if (op == "endpoint_list_scoped") {
+        const std::string raw_list = CTS::DB::get_scoped_endpoints_telemetry_json(
+            verified_sess.to_identity_scope(),
+            has_warrant ? wctx.subject_tenancy_id : "");
+
+        auto parsed_arr = nlohmann::json::parse(raw_list, nullptr, false);
+        if (!parsed_arr.is_array()) {
+            parsed_arr = nlohmann::json::array();
+        }
+
+        for (auto& ep : parsed_arr) {
+            const std::string dev_id = ep.value("device_id", "");
+            const bool mux_up = CTS::Endpoints::EndpointMuxBroker::instance().is_device_mux_online(dev_id);
+            const bool recent_hb = ep.value("recent_heartbeat", false);
+            ep["mux_mode"]  = mux_up ? "LIVE-TLV" : "POLL-ONLY";
+            ep["is_online"] = ep.value("is_active", false) && (mux_up || recent_hb);
+        }
+
+        return {
+            {"status", "ok"},
+            {"effective_tenancy", has_warrant ? wctx.subject_tenancy_id : verified_sess.tenancy_id},
+            {"endpoints", std::move(parsed_arr)}
+        };
+    }
+
+    // op == "endpoint_push_tlv" (Requires Desktop Operator+ and no read-only Warrant)
+    if (has_warrant || verified_sess.role == "Auditor" || verified_sess.role == "User" ||
+        verified_sess.device_type == "mobile_web") {
+        return {{"status", "error"}, {"error", "Desktop Operator, TenantAdmin, or Administrator session required"}};
+    }
+
+    const std::string target_dev = req.value("device_id", "");
+    const std::string cmd_name   = req.value("command", "");
+    const nlohmann::json args_j  = (req.contains("args") && req["args"].is_object())
+                                       ? req["args"]
+                                       : nlohmann::json::object();
+
+    if (!CTS::Validate::is_valid_uuid(target_dev) || !CTS::Validate::is_valid_app_id(cmd_name)) {
+        return {{"status", "error"}, {"error", "CWE-20 Rejection: Invalid device_id or command identifier"}};
+    }
+
+    std::string dev_tenancy;
+    std::string dev_name;
+    if (!CTS::DB::can_caller_access_device(verified_sess.to_identity_scope(), target_dev, dev_tenancy, dev_name)) {
+        return {{"status", "error"}, {"error", "Target endpoint not found within caller's tenancy scope"}};
+    }
+
+    if (!CTS::Endpoints::EndpointMuxBroker::instance().push_app_command(
+            target_dev, caller_app, verified_sess.username, cmd_name, args_j)) {
+        return {{"status", "error"}, {"error", "Target endpoint has no active LIVE-TLV connection"}};
+    }
+
+    CTS::DB::append_security_audit_log(
+        "ENDPOINT_TLV_COMMAND_PUSHED",
+        verified_sess.username,
+        verified_sess.bound_cert_sha256,
+        "/api/" + caller_app,
+        "",
+        "App '" + caller_app + "' pushed TLV command '" + cmd_name + "' to '" + dev_name + "' (" + target_dev + ")",
+        verified_sess.tenancy_id
+    );
+    return {{"status", "ok"}, {"device_id", target_dev}};
+}
+// ==========================================================================
+// [LANDMARK END: SECTION_2B_ZTE_ENDPOINT_ENGINE_IPC_BUS]
+// ==========================================================================
+
+const std::string app_id = req.value("app_id", "");
 
     if (!CTS::Validate::is_valid_app_id(app_id) || app_id == "admin_identity") {
         return {{"status", "error"}, {"error", "Invalid or reserved engine app_id"}};
@@ -651,6 +772,16 @@ nlohmann::json handle_app_registry_packet(const std::string& raw_payload) {
         for (const auto& p : req["mobile_web_prefixes"]) {
             if (p.is_string() && CTS::Validate::is_valid_route_prefix(p.get< std::string >())) {
                 rt.mobile_web_prefixes.push_back(p.get< std::string >());
+            }
+        }
+    }
+    if (req.contains("machine_mtls_prefixes") && req["machine_mtls_prefixes"].is_array()) {
+        for (const auto& p : req["machine_mtls_prefixes"]) {
+            if (p.is_string()) {
+                const std::string mp = p.get< std::string >();
+                if (mp.starts_with(rt.prefix) && mp.find("..") == std::string::npos) {
+                    rt.machine_mtls_prefixes.push_back(mp);
+                }
             }
         }
     }
@@ -1350,8 +1481,11 @@ int main() {
     }
     const CTS::EngineConfig& cfg = CTS::get_engine_config();
 
-    // 3. Initialise or load Sovereign Internal ECDSA P-256 Root CA & Server Cert
+    // 3. Initialise or load Sovereign Internal ECDSA P-256 Root CA, Server Cert & Ed25519 Vault Authority
     if (!CTS::PKI::init_or_load_internal_ca()) {
+        return EXIT_FAILURE;
+    }
+    if (!CTS::VaultAttestation::init_or_load_authority_ed25519(cfg.pki_dir)) {
         return EXIT_FAILURE;
     }
 
@@ -1804,8 +1938,35 @@ int main() {
              req.path == "/api/v1/discovery" &&
              req.method == "GET");
 
+        const bool is_mtls_pin_attest =
+            (!peer.is_jail_bootstrap &&
+             peer.device_type != "mobile_web" &&
+             !req.has_header("Authorization") &&
+             ((req.path == "/api/v1/devices/attest-pin" && req.method == "POST") ||
+              (req.path == "/api/v1/endpoints/health" && req.method == "GET") ||
+              (req.path == "/api/v1/endpoints/heartbeat" && req.method == "POST") ||
+              (req.path == "/api/v1/endpoints/mux" && (req.method == "GET" || req.method == "POST"))));
+
+        bool is_machine_mtls_app_route = false;
+        if (!peer.is_jail_bootstrap &&
+            peer.device_type != "mobile_web" &&
+            !req.has_header("Authorization") &&
+            (req.method == "GET" || req.method == "POST")) {
+            RouteTarget candidate_rt{};
+            if (match_active_gateway_route(req.path, candidate_rt)) {
+                for (const auto& mpfx : candidate_rt.machine_mtls_prefixes) {
+                    if (req.path.starts_with(mpfx)) {
+                        is_machine_mtls_app_route = true;
+                        break;
+                    }
+                }
+            }
+        }
+
         if (is_handover_route ||
             is_mtls_discovery ||
+            is_mtls_pin_attest ||
+            is_machine_mtls_app_route ||
             (req.path == "/portal" && req.method == "GET") ||
             (req.path == "/api/v1/auth/login" && req.method == "POST") ||
             (req.path == "/api/v1/auth/request-reset" && req.method == "POST") ||
@@ -1993,15 +2154,29 @@ int main() {
             g_open_web_interface_active.store(false);
             g_global_state_version.fetch_add(1);
 
+            const std::string root_ca_sha256 =
+                CTS::VaultAttestation::compute_pem_cert_der_sha256_hex(ho.root_ca_pem);
+            std::string pin_sig_b64;
+            (void)CTS::VaultAttestation::sign_device_pin_v4(
+                ho.device_id,
+                ho.assigned_ip,
+                cfg.vpn_server_pubkey,
+                root_ca_sha256,
+                ho.cert_fingerprint_sha256,
+                pin_sig_b64
+            );
+
             nlohmann::json resp = {
-                {"DeviceID",            ho.device_id},
-                {"AssignedIP",          ho.assigned_ip},
-                {"ServerPublicKey",     cfg.vpn_server_pubkey},
-                {"Endpoint",            cfg.vpn_external_ip + ":" + std::to_string(cfg.vpn_port)},
-                {"GatewayInternalUrl",  "https://" + cfg.api_internal_ip + ":" + std::to_string(cfg.mtls_port)},
-                {"SignedClientCertPEM", ho.signed_client_cert_pem},
-                {"RootCACertPEM",       ho.root_ca_pem},
-                {"CertFingerprint",     ho.cert_fingerprint_sha256}
+                {"DeviceID",                  ho.device_id},
+                {"AssignedIP",                ho.assigned_ip},
+                {"ServerPublicKey",           cfg.vpn_server_pubkey},
+                {"Endpoint",                  cfg.vpn_external_ip + ":" + std::to_string(cfg.vpn_port)},
+                {"GatewayInternalUrl",        "https://" + cfg.api_internal_ip + ":" + std::to_string(cfg.mtls_port)},
+                {"SignedClientCertPEM",       ho.signed_client_cert_pem},
+                {"RootCACertPEM",             ho.root_ca_pem},
+                {"CertFingerprint",           ho.cert_fingerprint_sha256},
+                {"AuthorityEd25519PublicKey", CTS::VaultAttestation::get_authority_ed25519_pubkey_b64()},
+                {"AuthorityPinSignature",     pin_sig_b64}
             };
             res.set_content(resp.dump(), "application/json");
         } catch (const std::exception&) {
@@ -2965,6 +3140,369 @@ int main() {
         res.set_content("{\"status\":\"success\"}", "application/json");
     });
 
+    // Machine-mTLS Vault v3 -> v4 Ed25519 Origin Pin Upgrade Endpoint
+    mtls_svr.Post("/api/v1/devices/attest-pin", [&cfg](const httplib::Request& req, httplib::Response& res) {
+        std::string cert_sha256;
+        std::string cert_ou;
+        if (!CTS::PKI::extract_peer_mtls_identity(req.ssl, cert_sha256, cert_ou)) {
+            res.status = 403;
+            res.set_content("{\"error\":\"mTLS peer certificate required.\"}", "application/json");
+            return;
+        }
+        const auto peer = CTS::DB::verify_mtls_peer_certificate(cert_sha256, false);
+        if (!peer.verified || peer.is_jail_bootstrap || peer.device_type == "mobile_web") {
+            res.status = 403;
+            res.set_content("{\"error\":\"Permanent hardware endpoint mTLS certificate required.\"}", "application/json");
+            return;
+        }
+
+        const std::string root_ca_sha256 =
+            CTS::VaultAttestation::compute_pem_cert_der_sha256_hex(CTS::PKI::get_root_ca_pem());
+        std::string pin_sig_b64;
+        if (!CTS::VaultAttestation::sign_device_pin_v4(
+                peer.device_id,
+                peer.vpn_ip_address,
+                cfg.vpn_server_pubkey,
+                root_ca_sha256,
+                cert_sha256,
+                pin_sig_b64)) {
+            res.status = 500;
+            res.set_content("{\"error\":\"Authority Ed25519 signing unavailable.\"}", "application/json");
+            return;
+        }
+
+        res.set_content(nlohmann::json({
+            {"status",                    "ok"},
+            {"DeviceID",                  peer.device_id},
+            {"AssignedIP",                peer.vpn_ip_address},
+            {"AuthorityEd25519PublicKey", CTS::VaultAttestation::get_authority_ed25519_pubkey_b64()},
+            {"AuthorityPinSignature",     pin_sig_b64}
+        }).dump(), "application/json");
+    });
+
+    // Tenancy-Scoped Stateless Ed25519 Endpoint Decommission / Unlock Token Generator
+    mtls_svr.Post(R"(/api/v1/devices/([0-9a-fA-F-]{36})/unlock-token)", [](const httplib::Request& req, httplib::Response& res) {
+        SessionData sess{};
+        if (!lookup_active_session(req, sess) ||
+            (sess.role != "Administrator" && sess.role != "TenantAdmin") ||
+            sess.device_type == "mobile_web") {
+            res.status = 403;
+            res.set_content("{\"error\":\"Desktop Administrator or TenantAdmin session required.\"}", "application/json");
+            return;
+        }
+
+        const std::string target_dev_id = req.matches[1].str();
+        const auto visible_devices = nlohmann::json::parse(
+            CTS::DB::get_scoped_devices_json(sess.to_identity_scope()), nullptr, false);
+
+        std::string target_ip;
+        std::string target_name;
+        if (visible_devices.is_array()) {
+            for (const auto& d : visible_devices) {
+                if (d.value("device_id", "") == target_dev_id) {
+                    target_ip   = d.value("vpn_ip_address", "");
+                    target_name = d.value("machine_name", "Endpoint");
+                    break;
+                }
+            }
+        }
+
+        if (target_ip.empty()) {
+            res.status = 404;
+            res.set_content("{\"error\":\"Target endpoint not found within your tenancy scope.\"}", "application/json");
+            return;
+        }
+
+        int ttl_seconds = 900;
+        if (!req.body.empty()) {
+            const auto body = nlohmann::json::parse(req.body, nullptr, false);
+            if (body.is_object() && body.contains("ttl_seconds") && body["ttl_seconds"].is_number_integer()) {
+                ttl_seconds = body["ttl_seconds"].get<int>();
+            }
+        }
+
+        std::string unlock_token;
+        std::int64_t exp_unix = 0;
+        if (!CTS::VaultAttestation::mint_unlock_token_v4(target_dev_id, target_ip, ttl_seconds, unlock_token, exp_unix)) {
+            res.status = 500;
+            res.set_content("{\"error\":\"Failed signing Ed25519 vault unlock token.\"}", "application/json");
+            return;
+        }
+
+        CTS::DB::append_security_audit_log(
+            "DEVICE_UNLOCK_TOKEN_MINTED",
+            sess.username,
+            sess.bound_cert_sha256,
+            req.path,
+            "",
+            "Minted single-use Ed25519 vault unlock token for '" + target_name + "' (" + target_dev_id + ")",
+            sess.tenancy_id
+        );
+
+        res.set_content(nlohmann::json({
+            {"status",       "success"},
+            {"device_id",    target_dev_id},
+            {"machine_name", target_name},
+            {"expires_unix", exp_unix},
+            {"unlock_token", unlock_token}
+        }).dump(), "application/json");
+    });
+
+    // ==========================================================================
+    // [LANDMARK START: SECTION_ZTE_UNIVERSAL_ENDPOINT_MUX_AND_E2EE_ROUTES]
+    // Universal Plane B Endpoint Telemetry, CTST Binary TLV Mux & E2EE Broker
+    // ==========================================================================
+    mtls_svr.Get("/api/v1/endpoints/health", [](const httplib::Request&, httplib::Response& res) {
+        res.set_content("{\"status\":\"online\",\"subsystem\":\"zte_endpoint_mux\",\"proto\":\"cts_tlv_v1\"}",
+                        "application/json");
+    });
+
+    mtls_svr.Post("/api/v1/endpoints/heartbeat", [](const httplib::Request& req, httplib::Response& res) {
+        std::string cert_sha256;
+        std::string cert_ou;
+        if (!CTS::PKI::extract_peer_mtls_identity(req.ssl, cert_sha256, cert_ou)) {
+            res.status = 403;
+            return;
+        }
+        const auto mscope = CTS::DB::resolve_machine_mtls_scope(cert_sha256);
+        if (!mscope.valid || mscope.device_type == "mobile_web") {
+            res.status = 403;
+            res.set_content("{\"error\":\"Permanent hardware endpoint mTLS certificate required.\"}", "application/json");
+            return;
+        }
+
+        const auto body = nlohmann::json::parse(req.body, nullptr, false);
+        if (!body.is_object()) {
+            res.status = 400;
+            res.set_content("{\"error\":\"Malformed JSON heartbeat.\"}", "application/json");
+            return;
+        }
+
+        const std::string body_dev_id = body.value("device_id", "");
+        if (!body_dev_id.empty() && body_dev_id != mscope.device_id) {
+            res.status = 403;
+            res.set_content("{\"error\":\"mTLS device certificate mismatch.\"}", "application/json");
+            return;
+        }
+
+        const std::string m_name = body.value("machine_name", mscope.machine_name);
+        const std::string os_d   = body.value("os_description", "Unknown OS");
+        const std::string arch   = body.value("architecture", "X64");
+        const std::string d_ver  = body.value("daemon_version", "1.2.0");
+        const int64_t up_ms      = body.value("uptime_ms", int64_t{0});
+
+        if (m_name.size() > 150 || os_d.size() > 255 || arch.size() > 32 || d_ver.size() > 32) {
+            res.status = 400;
+            res.set_content("{\"error\":\"CWE-20 Rejection: Heartbeat field length out of bounds.\"}", "application/json");
+            return;
+        }
+
+        (void)CTS::DB::record_endpoint_heartbeat(mscope.device_id, m_name, os_d, arch, d_ver, up_ms);
+        res.set_content("{\"status\":\"ok\",\"pinned\":true}", "application/json");
+    });
+
+    mtls_svr.Get("/api/v1/endpoints/mux", [](const httplib::Request& req, httplib::Response& res) {
+        std::string cert_sha256;
+        std::string cert_ou;
+        if (!CTS::PKI::extract_peer_mtls_identity(req.ssl, cert_sha256, cert_ou)) {
+            res.status = 403;
+            return;
+        }
+        const auto mscope = CTS::DB::resolve_machine_mtls_scope(cert_sha256);
+        if (!mscope.valid || mscope.device_type == "mobile_web") {
+            res.status = 403;
+            res.set_content("{\"error\":\"Hardware endpoint mTLS identity required.\"}", "application/json");
+            return;
+        }
+
+        CTS::Endpoints::EndpointMuxBroker::instance().attach_downlink(mscope.tenancy_id, mscope.device_id, res);
+    });
+
+    mtls_svr.Post("/api/v1/endpoints/mux", [](const httplib::Request& req, httplib::Response& res) {
+        std::string cert_sha256;
+        std::string cert_ou;
+        if (!CTS::PKI::extract_peer_mtls_identity(req.ssl, cert_sha256, cert_ou)) {
+            res.status = 403;
+            return;
+        }
+        const auto mscope = CTS::DB::resolve_machine_mtls_scope(cert_sha256);
+        if (!mscope.valid || mscope.device_type == "mobile_web") {
+            res.status = 403;
+            return;
+        }
+
+        std::size_t processed = 0U;
+        if (!CTS::Endpoints::EndpointMuxBroker::instance().handle_uplink_payload(mscope.device_id, req.body, processed)) {
+            res.status = 400;
+            res.set_content("{\"error\":\"CWE-20 Rejection: Malformed CTST binary TLV frame.\"}", "application/json");
+            return;
+        }
+
+        res.set_content(nlohmann::json({{"status", "ok"}, {"frames", processed}}).dump(), "application/json");
+    });
+
+    mtls_svr.Get("/api/v1/endpoints", [](const httplib::Request& req, httplib::Response& res) {
+        SessionData sess{};
+        if (!lookup_active_session(req, sess)) {
+            res.status = 401;
+            return;
+        }
+
+        CTS::DB::ActiveWarrantContext wctx{};
+        const bool has_warrant = CTS::DB::check_active_warrant_context(sess.username, req.path, wctx);
+
+        const std::string raw = CTS::DB::get_scoped_endpoints_telemetry_json(
+            sess.to_identity_scope(),
+            has_warrant ? wctx.subject_tenancy_id : "");
+
+        auto arr = nlohmann::json::parse(raw, nullptr, false);
+        if (!arr.is_array()) arr = nlohmann::json::array();
+
+        for (auto& ep : arr) {
+            const std::string dev_id = ep.value("device_id", "");
+            const bool mux_up = CTS::Endpoints::EndpointMuxBroker::instance().is_device_mux_online(dev_id);
+            const bool recent_hb = ep.value("recent_heartbeat", false);
+            ep["mux_mode"]  = mux_up ? "LIVE-TLV" : "POLL-ONLY";
+            ep["is_online"] = ep.value("is_active", false) && (mux_up || recent_hb);
+        }
+
+        res.set_content(nlohmann::json({{"rows", std::move(arr)}}).dump(), "application/json");
+    });
+
+    mtls_svr.Post("/api/v1/endpoints/sessions/open", [](const httplib::Request& req, httplib::Response& res) {
+        SessionData sess{};
+        if (!lookup_active_session(req, sess) || sess.device_type == "mobile_web" ||
+            sess.role == "Auditor" || sess.role == "User") {
+            res.status = 403;
+            res.set_content("{\"error\":\"Desktop Operator, TenantAdmin, or Administrator session required.\"}", "application/json");
+            return;
+        }
+
+        const auto body = nlohmann::json::parse(req.body, nullptr, false);
+        if (!body.is_object()) {
+            res.status = 400;
+            return;
+        }
+
+        const std::string target_dev = body.value("target_device_id", "");
+        const std::string kind       = body.value("session_kind", "ping_probe");
+        const std::string op_pub     = body.value("operator_x25519_pub", "");
+        const std::string op_ip      = body.value("operator_vpn_ip", "");
+        const int op_port            = body.value("operator_direct_port", 0);
+
+        if (!CTS::Validate::is_valid_uuid(target_dev) ||
+            !CTS::Validate::is_valid_app_id(kind) ||
+            op_pub.empty() || op_pub.size() > 64 ||
+            !CTS::Validate::is_valid_ipv4(op_ip) ||
+            op_port < 0 || op_port > 65535) {
+            res.status = 400;
+            res.set_content("{\"error\":\"CWE-20 Rejection: Invalid E2EE session parameters.\"}", "application/json");
+            return;
+        }
+
+        std::string dev_tenancy;
+        std::string dev_name;
+        if (!CTS::DB::can_caller_access_device(sess.to_identity_scope(), target_dev, dev_tenancy, dev_name)) {
+            res.status = 404;
+            res.set_content("{\"error\":\"Target endpoint not found within caller tenancy scope.\"}", "application/json");
+            return;
+        }
+
+        const std::string session_id = CTS::Endpoints::generate_session_uuid_v4();
+        nlohmann::json broker_reply;
+        std::string broker_err;
+        if (!CTS::Endpoints::EndpointMuxBroker::instance().open_session_and_await_accept(
+                session_id,
+                dev_tenancy,
+                target_dev,
+                sess.username,
+                kind,
+                op_pub,
+                op_ip,
+                op_port,
+                broker_reply,
+                broker_err)) {
+            res.status = 502;
+            res.set_content(nlohmann::json({{"error", broker_err}}).dump(), "application/json");
+            return;
+        }
+
+        CTS::DB::append_security_audit_log(
+            "ENDPOINT_E2EE_SESSION_OPENED",
+            sess.username,
+            sess.bound_cert_sha256,
+            req.path,
+            "",
+            "Opened E2EE X25519 session (" + kind + " via " + broker_reply.value("transport_mode", "") +
+            ") to '" + dev_name + "' (" + target_dev + ")",
+            sess.tenancy_id
+        );
+        res.set_content(broker_reply.dump(), "application/json");
+    });
+
+    mtls_svr.Post(R"(/api/v1/endpoints/sessions/([0-9a-fA-F-]{36})/relay)", [](const httplib::Request& req, httplib::Response& res) {
+        SessionData sess{};
+        if (!lookup_active_session(req, sess) || sess.device_type == "mobile_web" ||
+            sess.role == "Auditor" || sess.role == "User") {
+            res.status = 403;
+            return;
+        }
+
+        const std::string sid = req.matches[1].str();
+        std::string reply_cipher;
+        std::string err;
+        if (!CTS::Endpoints::EndpointMuxBroker::instance().relay_initiator_ciphertext_and_await_reply(
+                sess.username, sid, req.body, reply_cipher, err)) {
+            res.status = 502;
+            res.set_content(nlohmann::json({{"error", err}}).dump(), "application/json");
+            return;
+        }
+
+        res.set_content(reply_cipher, "application/octet-stream");
+    });
+
+    mtls_svr.Post(R"(/api/v1/endpoints/sessions/([0-9a-fA-F-]{36})/close)", [](const httplib::Request& req, httplib::Response& res) {
+        SessionData sess{};
+        if (!lookup_active_session(req, sess) || sess.device_type == "mobile_web" ||
+            sess.role == "Auditor" || sess.role == "User") {
+            res.status = 403;
+            return;
+        }
+
+        const std::string sid = req.matches[1].str();
+        std::string target_dev;
+        (void)CTS::Endpoints::EndpointMuxBroker::instance().close_session(sess.username, sid, target_dev);
+
+        std::string summary;
+        if (!req.body.empty()) {
+            const auto body = nlohmann::json::parse(req.body, nullptr, false);
+            if (body.is_object()) {
+                summary = body.value("summary", "");
+                if (target_dev.empty()) target_dev = body.value("target_device_id", "");
+            }
+        }
+
+        if (CTS::Validate::is_valid_uuid(target_dev) && !summary.empty() && summary.size() <= 150) {
+            if (CTS::DB::update_endpoint_e2ee_status(sess.to_identity_scope(), target_dev, summary)) {
+                CTS::DB::append_security_audit_log(
+                    "ENDPOINT_E2EE_VERIFIED",
+                    sess.username,
+                    sess.bound_cert_sha256,
+                    req.path,
+                    "",
+                    "Verified E2EE link to " + target_dev + ": " + summary,
+                    sess.tenancy_id
+                );
+                g_global_state_version.fetch_add(1);
+            }
+        }
+
+        res.set_content("{\"status\":\"closed\"}", "application/json");
+    });
+    // ==========================================================================
+    // [LANDMARK END: SECTION_ZTE_UNIVERSAL_ENDPOINT_MUX_AND_E2EE_ROUTES]
+    // ==========================================================================
+
     mtls_svr.Post("/api/v1/devices/mobile-web/enrol", [&cfg](const httplib::Request& req, httplib::Response& res) {
         SessionData sess{};
         if (!lookup_active_session(req, sess) ||
@@ -3359,23 +3897,60 @@ int main() {
     }
 
     auto forward_to_registered_app_container = [](const httplib::Request& req, httplib::Response& res) {
+        RouteTarget target{};
+        const bool route_matched = match_active_gateway_route(req.path, target);
+
         std::string token;
         SessionData session_snapshot{};
-        if (!extract_bearer_token(req, token) || !lookup_active_session(req, session_snapshot)) {
-            res.status = 401;
-            res.set_content("{\"error\":\"Unauthorized.\"}", "application/json");
-            return;
+        const bool has_human_session =
+            extract_bearer_token(req, token) && lookup_active_session(req, session_snapshot);
+
+        bool is_device_mtls_call = false;
+        std::string peer_cert_sha256;
+        CTS::DB::MachineMtlsScope machine_scope{};
+
+        if (!has_human_session) {
+            bool prefix_permits_machine_mtls = false;
+            if (route_matched && (req.method == "GET" || req.method == "POST")) {
+                for (const auto& mpfx : target.machine_mtls_prefixes) {
+                    if (req.path.starts_with(mpfx)) {
+                        prefix_permits_machine_mtls = true;
+                        break;
+                    }
+                }
+            }
+
+            std::string cert_ou;
+            if (!prefix_permits_machine_mtls ||
+                !CTS::PKI::extract_peer_mtls_identity(req.ssl, peer_cert_sha256, cert_ou)) {
+                res.status = 401;
+                res.set_content("{\"error\":\"Unauthorized.\"}", "application/json");
+                return;
+            }
+
+            machine_scope = CTS::DB::resolve_machine_mtls_scope(peer_cert_sha256);
+            if (!machine_scope.valid || machine_scope.device_type == "mobile_web") {
+                res.status = 403;
+                res.set_content("{\"error\":\"Hardware endpoint mTLS scope unverified or inactive.\"}", "application/json");
+                return;
+            }
+
+            is_device_mtls_call                = true;
+            session_snapshot.username          = "device:" + machine_scope.device_id;
+            session_snapshot.tenancy_id        = machine_scope.tenancy_id;
+            session_snapshot.device_id         = machine_scope.device_id;
+            session_snapshot.device_type       = machine_scope.device_type;
+            session_snapshot.bound_cert_sha256 = peer_cert_sha256;
         }
 
-        RouteTarget target{};
-        if (!match_active_gateway_route(req.path, target)) {
+        if (!route_matched) {
             CTS_DEBUG_TRACE("CTS-PROXY", "Unmatched app route (app not present/registered): " + req.method + " " + req.path);
             res.status = 404;
             res.set_content("{\"error\":\"Requested app route is not currently registered.\"}", "application/json");
             return;
         }
 
-        if (session_snapshot.device_type == "mobile_web") {
+        if (!is_device_mtls_call && session_snapshot.device_type == "mobile_web") {
             if (!target.mobile_web_allowed) {
                 res.status = 403;
                 res.set_content("{\"error\":\"Application prohibited on mobile browser endpoints.\"}", "application/json");
@@ -3400,67 +3975,459 @@ int main() {
 
         CTS::DB::ActiveWarrantContext warrant_ctx{};
         const bool warrant_get_active =
+            (!is_device_mtls_call) &&
             (req.method == "GET") &&
             CTS::DB::check_active_warrant_context(session_snapshot.username, req.path, warrant_ctx);
 
-        httplib::Client cli(target.host, target.port);
-        cli.set_connection_timeout(5, 0);
-        cli.set_read_timeout(15, 0);
-
-        const std::string ctype = req.has_header("Content-Type")
-                                      ? req.get_header_value("Content-Type")
-                                      : "application/json";
-
-        httplib::Headers proxy_headers = {
-            {"Authorization",           "Bearer " + token},
-            {"Content-Type",            ctype},
-            {"X-CTS-User",              session_snapshot.username},
-            {"X-CTS-User-Id",           session_snapshot.user_id},
-            {"X-CTS-Role",              session_snapshot.role},
-            {"X-CTS-Tenancy-Id",        session_snapshot.tenancy_id},
-            {"X-CTS-Parent-Tenancy-Id", session_snapshot.parent_tenancy_id},
-            {"X-CTS-Tenancy-Tier",      session_snapshot.tenancy_tier},
-            {"X-CTS-Server-Owner",      session_snapshot.is_server_owner ? "true" : "false"},
-            {"X-CTS-Device-Type",       session_snapshot.device_type}
-        };
-        if (warrant_get_active) {
-            proxy_headers.emplace("X-CTS-Warrant-Ref",     warrant_ctx.warrant_reference);
-            proxy_headers.emplace("X-CTS-Warrant-Tenancy", warrant_ctx.subject_tenancy_id);
-            proxy_headers.emplace("X-CTS-Warrant-Scope",   warrant_ctx.subject_resource_scope);
-        }
-
-        const std::string forward_uri = build_forward_path_with_query(req);
-        CTS_DEBUG_TRACE("CTS-PROXY", "Forwarding " + req.method + " " + forward_uri +
-                                     " [tenancy=" + session_snapshot.tenancy_id +
-                                     " role=" + session_snapshot.role + "] -> " +
-                                     target.host + ":" + std::to_string(target.port));
-
-        httplib::Result proxy_res;
-        if (req.method == "GET") {
-            proxy_res = cli.Get(forward_uri, proxy_headers);
-        } else if (req.method == "POST") {
-            proxy_res = cli.Post(forward_uri, proxy_headers, req.body, ctype);
-        } else if (req.method == "PUT") {
-            proxy_res = cli.Put(forward_uri, proxy_headers, req.body, ctype);
-        } else if (req.method == "DELETE") {
-            proxy_res = cli.Delete(forward_uri, proxy_headers, req.body, ctype);
-        } else {
+        // ======================================================================
+        // [LANDMARK START: SECTION_ZTE_UNBUFFERED_STREAM_AND_RANGE_PROXY]
+        // Cel-Tech-Serv Pty Ltd — Zero-Buffering HTTP/1.1 App Container Proxy
+        // Supports JSON REST, HTTP HEAD probes, HTTP 206 Byte-Range media seeks,
+        // infinite Transfer-Encoding: chunked fMP4 pipes, and multi-GB exports.
+        // ======================================================================
+        if (req.method != "GET" && req.method != "HEAD" &&
+            req.method != "POST" && req.method != "PUT" && req.method != "DELETE") {
             res.status = 405;
             res.set_content("{\"error\":\"HTTP method not permitted.\"}", "application/json");
             return;
         }
 
-        if (!proxy_res) {
+        auto has_crlf = [](std::string_view sv) noexcept {
+            return sv.find('\r') != std::string_view::npos || sv.find('\n') != std::string_view::npos;
+        };
+
+        auto is_valid_range_hdr = [&](std::string_view rv) noexcept {
+            if (rv.size() < 7 || rv.size() > 64 || !rv.starts_with("bytes=") || has_crlf(rv)) {
+                return false;
+            }
+            for (std::size_t i = 6; i < rv.size(); ++i) {
+                const char c = rv[i];
+                if (!((c >= '0' && c <= '9') || c == '-' || c == ',' || c == ' ')) {
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        const std::string ctype = req.has_header("Content-Type")
+                                      ? req.get_header_value("Content-Type")
+                                      : "application/json";
+        const std::string forward_uri = build_forward_path_with_query(req);
+        if (has_crlf(forward_uri) || has_crlf(ctype)) {
+            res.status = 400;
+            res.set_content("{\"error\":\"CWE-20 Rejection: Control characters in upstream request.\"}", "application/json");
+            return;
+        }
+
+        struct UpstreamSocketSession {
+            int fd{-1};
+            std::string preread;
+            std::size_t preread_pos{0};
+            std::size_t chunk_remaining{0};
+            bool chunk_eof{false};
+
+            ~UpstreamSocketSession() { close_fd(); }
+
+            void close_fd() noexcept {
+                if (fd >= 0) {
+                    if (::close(fd) == -1) {
+                        CTS_LOG_WARN("CTS-PROXY", std::string("close(upstream_fd) warning: ") + std::strerror(errno));
+                    }
+                    fd = -1;
+                }
+            }
+
+            ssize_t read_some(char* dst, std::size_t max_len, int timeout_ms) {
+                if (preread_pos < preread.size()) {
+                    const std::size_t avail = preread.size() - preread_pos;
+                    const std::size_t take = std::min(avail, max_len);
+                    std::memcpy(dst, preread.data() + preread_pos, take);
+                    preread_pos += take;
+                    if (preread_pos == preread.size()) {
+                        preread.clear();
+                        preread_pos = 0;
+                    }
+                    return static_cast< ssize_t >(take);
+                }
+
+                while (fd >= 0) {
+                    pollfd pfd{};
+                    pfd.fd = fd;
+                    pfd.events = POLLIN;
+                    const int prc = ::poll(&pfd, 1, timeout_ms);
+                    if (prc == -1) {
+                        if (errno == EINTR) continue;
+                        CTS_LOG_ERROR("CTS-PROXY", std::string("poll(upstream_read) failed: ") + std::strerror(errno));
+                        return -1;
+                    }
+                    if (prc == 0) {
+                        CTS_LOG_WARN("CTS-PROXY", "Upstream app container read timed out.");
+                        return -1;
+                    }
+                    const ssize_t n = ::read(fd, dst, max_len);
+                    if (n == -1) {
+                        if (errno == EINTR) continue;
+                        CTS_LOG_ERROR("CTS-PROXY", std::string("read(upstream_fd) failed: ") + std::strerror(errno));
+                        return -1;
+                    }
+                    return n;
+                }
+                return -1;
+            }
+
+            bool read_line_crlf(std::string& out_line, int timeout_ms) {
+                out_line.clear();
+                char ch = '\0';
+                while (out_line.size() < 4096) {
+                    const ssize_t n = read_some(&ch, 1, timeout_ms);
+                    if (n <= 0) return false;
+                    out_line.push_back(ch);
+                    if (out_line.size() >= 2 &&
+                        out_line[out_line.size() - 2] == '\r' &&
+                        out_line[out_line.size() - 1] == '\n') {
+                        out_line.resize(out_line.size() - 2);
+                        return true;
+                    }
+                }
+                return false;
+            }
+        };
+
+        // 1. Connect to registered app container on cts_master_network with SOCK_CLOEXEC
+        addrinfo hints{};
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
+        addrinfo* res_list = nullptr;
+        const std::string port_str = std::to_string(target.port);
+
+        if (::getaddrinfo(target.host.c_str(), port_str.c_str(), &hints, &res_list) != 0 || res_list == nullptr) {
+            CTS_LOG_ERROR("CTS-PROXY", "getaddrinfo failed for upstream " + target.host + ":" + port_str);
+            res.status = 502;
+            res.set_content("{\"error\":\"Bad Gateway: Unable to resolve sovereign app container.\"}", "application/json");
+            return;
+        }
+
+        auto session = std::make_shared< UpstreamSocketSession >();
+        for (addrinfo* rp = res_list; rp != nullptr; rp = rp->ai_next) {
+            const int sfd = ::socket(rp->ai_family, rp->ai_socktype | SOCK_CLOEXEC, rp->ai_protocol);
+            if (sfd == -1) continue;
+
+            const int flags = ::fcntl(sfd, F_GETFL, 0);
+            if (flags != -1) (void)::fcntl(sfd, F_SETFL, flags | O_NONBLOCK);
+
+            int crc = ::connect(sfd, rp->ai_addr, rp->ai_addrlen);
+            if (crc == -1 && errno == EINPROGRESS) {
+                pollfd cpfd{sfd, POLLOUT, 0};
+                if (::poll(&cpfd, 1, 5000) > 0) {
+                    int so_err = 0;
+                    socklen_t slen = sizeof(so_err);
+                    if (::getsockopt(sfd, SOL_SOCKET, SO_ERROR, &so_err, &slen) == 0 && so_err == 0) {
+                        crc = 0;
+                    }
+                }
+            }
+
+            if (crc == 0) {
+                if (flags != -1) (void)::fcntl(sfd, F_SETFL, flags);
+                session->fd = sfd;
+                break;
+            }
+            (void)::close(sfd);
+        }
+        ::freeaddrinfo(res_list);
+
+        if (session->fd == -1) {
+            CTS_LOG_WARN("CTS-PROXY", "Connect failed to app container " + target.host + ":" + port_str);
             res.status = 502;
             res.set_content("{\"error\":\"Bad Gateway: Sovereign app container unreachable.\"}", "application/json");
             return;
         }
 
-        res.status = proxy_res->status;
-        const std::string out_ct = proxy_res->has_header("Content-Type")
-                                       ? proxy_res->get_header_value("Content-Type")
-                                       : "application/json";
-        res.set_content(proxy_res->body, out_ct);
+        // 2. Transmit verified ZTE Plane B headers, optional Range header, and body
+        std::ostringstream req_wire;
+        req_wire << req.method << " " << forward_uri << " HTTP/1.1\r\n"
+                 << "Host: " << target.host << ":" << target.port << "\r\n"
+                 << "Connection: close\r\n"
+                 << "Content-Type: " << ctype << "\r\n";
+
+        if (is_device_mtls_call) {
+            req_wire << "X-CTS-Auth-Mode: device_mtls\r\n"
+                     << "X-CTS-Tenancy-Id: " << machine_scope.tenancy_id << "\r\n"
+                     << "X-CTS-Device-Id: " << machine_scope.device_id << "\r\n"
+                     << "X-CTS-Device-Name: " << (has_crlf(machine_scope.machine_name) ? "CTS_Endpoint" : machine_scope.machine_name) << "\r\n"
+                     << "X-CTS-Device-Ip: " << machine_scope.vpn_ip_address << "\r\n"
+                     << "X-CTS-Device-Type: " << machine_scope.device_type << "\r\n"
+                     << "X-CTS-Cert-Sha256: " << peer_cert_sha256 << "\r\n";
+        } else {
+            req_wire << "Authorization: Bearer " << token << "\r\n"
+                     << "X-CTS-Auth-Mode: operator_bearer\r\n"
+                     << "X-CTS-User: " << session_snapshot.username << "\r\n"
+                     << "X-CTS-User-Id: " << session_snapshot.user_id << "\r\n"
+                     << "X-CTS-Role: " << session_snapshot.role << "\r\n"
+                     << "X-CTS-Tenancy-Id: " << session_snapshot.tenancy_id << "\r\n"
+                     << "X-CTS-Parent-Tenancy-Id: " << session_snapshot.parent_tenancy_id << "\r\n"
+                     << "X-CTS-Tenancy-Tier: " << session_snapshot.tenancy_tier << "\r\n"
+                     << "X-CTS-Server-Owner: " << (session_snapshot.is_server_owner ? "true" : "false") << "\r\n"
+                     << "X-CTS-Device-Id: " << session_snapshot.device_id << "\r\n"
+                     << "X-CTS-Device-Type: " << session_snapshot.device_type << "\r\n";
+        }
+
+        if (warrant_get_active) {
+            req_wire << "X-CTS-Warrant-Ref: " << warrant_ctx.warrant_reference << "\r\n"
+                     << "X-CTS-Warrant-Tenancy: " << warrant_ctx.subject_tenancy_id << "\r\n"
+                     << "X-CTS-Warrant-Scope: " << warrant_ctx.subject_resource_scope << "\r\n";
+        }
+
+        if (req.has_header("Range")) {
+            const std::string range_val = req.get_header_value("Range");
+            if (is_valid_range_hdr(range_val)) {
+                req_wire << "Range: " << range_val << "\r\n";
+            }
+        }
+
+        if (!req.body.empty() || req.method == "POST" || req.method == "PUT") {
+            req_wire << "Content-Length: " << req.body.size() << "\r\n";
+        }
+        req_wire << "\r\n";
+
+        const std::string hdr_str = req_wire.str();
+        auto write_all_sock = [&](const char* data, std::size_t len) -> bool {
+            std::size_t sent = 0;
+            while (sent < len) {
+                pollfd wpfd{session->fd, POLLOUT, 0};
+                if (::poll(&wpfd, 1, 10000) <= 0) return false;
+                const ssize_t wn = ::write(session->fd, data + sent, len - sent);
+                if (wn == -1) {
+                    if (errno == EINTR) continue;
+                    CTS_LOG_ERROR("CTS-PROXY", std::string("write(upstream_fd) failed: ") + std::strerror(errno));
+                    return false;
+                }
+                sent += static_cast< std::size_t >(wn);
+            }
+            return true;
+        };
+
+        CTS_DEBUG_TRACE("CTS-PROXY", "Forwarding " + req.method + " " + forward_uri +
+                                     " [tenancy=" + session_snapshot.tenancy_id +
+                                     " principal=" + (is_device_mtls_call ? session_snapshot.username : ("role:" + session_snapshot.role)) +
+                                     "] -> " + target.host + ":" + port_str);
+
+        if (!write_all_sock(hdr_str.data(), hdr_str.size()) ||
+            (!req.body.empty() && !write_all_sock(req.body.data(), req.body.size()))) {
+            res.status = 502;
+            res.set_content("{\"error\":\"Bad Gateway: Upstream write interrupted.\"}", "application/json");
+            return;
+        }
+
+        // 3. Read upstream HTTP/1.1 response status & headers (up to 32 KiB cap)
+        std::string raw_hdr_buf;
+        raw_hdr_buf.reserve(2048);
+        std::array< char, 4096 > rx_tmp{};
+        std::size_t hdr_end_pos = std::string::npos;
+
+        while (raw_hdr_buf.size() < 32768) {
+            const ssize_t n = session->read_some(rx_tmp.data(), rx_tmp.size(), 60000);
+            if (n <= 0) break;
+            raw_hdr_buf.append(rx_tmp.data(), static_cast< std::size_t >(n));
+            hdr_end_pos = raw_hdr_buf.find("\r\n\r\n");
+            if (hdr_end_pos != std::string::npos) break;
+        }
+
+        if (hdr_end_pos == std::string::npos) {
+            res.status = 502;
+            res.set_content("{\"error\":\"Bad Gateway: Upstream returned invalid HTTP headers.\"}", "application/json");
+            return;
+        }
+
+        session->preread.assign(raw_hdr_buf.data() + hdr_end_pos + 4, raw_hdr_buf.size() - (hdr_end_pos + 4));
+        session->preread_pos = 0;
+
+        std::istringstream hdr_stream(raw_hdr_buf.substr(0, hdr_end_pos));
+        std::string status_line;
+        if (!std::getline(hdr_stream, status_line)) {
+            res.status = 502;
+            return;
+        }
+        if (!status_line.empty() && status_line.back() == '\r') status_line.pop_back();
+
+        int up_status = 502;
+        {
+            std::istringstream sl(status_line);
+            std::string http_ver;
+            sl >> http_ver >> up_status;
+        }
+        if (up_status < 100 || up_status > 599) up_status = 502;
+
+        std::string out_ct = "application/json";
+        bool is_chunked = false;
+        bool has_content_len = false;
+        std::size_t content_len = 0;
+
+        auto ascii_ieq = [](std::string_view a, std::string_view b) noexcept {
+            if (a.size() != b.size()) return false;
+            for (std::size_t i = 0; i < a.size(); ++i) {
+                if (std::tolower(static_cast< unsigned char >(a[i])) !=
+                    std::tolower(static_cast< unsigned char >(b[i]))) {
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        std::string hline;
+        while (std::getline(hdr_stream, hline)) {
+            if (!hline.empty() && hline.back() == '\r') hline.pop_back();
+            const std::size_t colon = hline.find(':');
+            if (colon == std::string::npos) continue;
+
+            const std::string hkey = hline.substr(0, colon);
+            std::string hval = hline.substr(colon + 1);
+            while (!hval.empty() && (hval.front() == ' ' || hval.front() == '\t')) hval.erase(hval.begin());
+            if (has_crlf(hkey) || has_crlf(hval)) continue;
+
+            if (ascii_ieq(hkey, "Content-Type")) {
+                out_ct = hval;
+            } else if (ascii_ieq(hkey, "Content-Length")) {
+                try {
+                    content_len = static_cast< std::size_t >(std::stoull(hval));
+                    has_content_len = true;
+                } catch (...) {}
+            } else if (ascii_ieq(hkey, "Transfer-Encoding")) {
+                std::string low_te = hval;
+                std::transform(low_te.begin(), low_te.end(), low_te.begin(),
+                               [](unsigned char c) { return static_cast< char >(std::tolower(c)); });
+                if (low_te.find("chunked") != std::string::npos) is_chunked = true;
+            } else if (ascii_ieq(hkey, "Content-Range") ||
+                       ascii_ieq(hkey, "Accept-Ranges") ||
+                       ascii_ieq(hkey, "Content-Disposition") ||
+                       ascii_ieq(hkey, "Cache-Control")) {
+                res.set_header(hkey, hval);
+            }
+        }
+
+        res.status = up_status;
+
+        // 4A. Bodyless responses (HEAD probes, 204 No Content, 304 Not Modified)
+        if (req.method == "HEAD" || up_status == 204 || up_status == 304 ||
+            (!is_chunked && has_content_len && content_len == 0)) {
+            res.set_header("Content-Type", out_ct);
+            if (has_content_len) {
+                res.set_header("Content-Length", std::to_string(content_len));
+            }
+            session->close_fd();
+            return;
+        }
+
+        // 4B. Fast-path buffered return for compact JSON / image payloads (<= 2 MiB, non-206)
+        constexpr std::size_t kDirectBufferMax = 2ULL * 1024ULL * 1024ULL;
+        if (!is_chunked && has_content_len && content_len <= kDirectBufferMax && up_status != 206) {
+            std::string body(content_len, '\0');
+            std::size_t got = 0;
+            while (got < content_len) {
+                const ssize_t n = session->read_some(body.data() + got, content_len - got, 15000);
+                if (n <= 0) break;
+                got += static_cast< std::size_t >(n);
+            }
+            session->close_fd();
+            body.resize(got);
+            res.set_content(std::move(body), out_ct);
+            return;
+        }
+
+        // 4C. Unbuffered fixed-length stream (HTTP 206 Byte-Range seeks & multi-GB MP4 exports)
+        if (!is_chunked && has_content_len) {
+            CTS_DEBUG_TRACE("CTS-PROXY-STREAM", "Streaming fixed-length upstream payload (" +
+                                                std::to_string(content_len) + " bytes, HTTP " +
+                                                std::to_string(up_status) + ") for " + forward_uri);
+            res.set_content_provider(
+                content_len,
+                out_ct,
+                [session](std::size_t /*offset*/, std::size_t length, httplib::DataSink& sink) -> bool {
+                    std::array< char, 32768 > buf{};
+                    std::size_t rem = length;
+                    while (rem > 0) {
+                        const std::size_t step = std::min(rem, buf.size());
+                        const ssize_t n = session->read_some(buf.data(), step, 30000);
+                        if (n <= 0) return false;
+                        if (!sink.write(buf.data(), static_cast< std::size_t >(n))) return false;
+                        rem -= static_cast< std::size_t >(n);
+                    }
+                    return true;
+                },
+                [session](bool /*success*/) {
+                    session->close_fd();
+                });
+            return;
+        }
+
+        // 4D. Unbuffered chunked / live fMP4 stream (de-chunks upstream HTTP/1.1 frames cleanly)
+        CTS_DEBUG_TRACE("CTS-PROXY-STREAM", "Opening unbuffered chunked stream for " + forward_uri);
+        res.set_chunked_content_provider(
+            out_ct,
+            [session, is_chunked](std::size_t /*offset*/, httplib::DataSink& sink) -> bool {
+                std::array< char, 32768 > buf{};
+
+                if (!is_chunked) {
+                    const ssize_t n = session->read_some(buf.data(), buf.size(), 30000);
+                    if (n < 0) return false;
+                    if (n == 0) {
+                        sink.done();
+                        return true;
+                    }
+                    return sink.write(buf.data(), static_cast< std::size_t >(n));
+                }
+
+                if (session->chunk_eof) {
+                    sink.done();
+                    return true;
+                }
+
+                if (session->chunk_remaining == 0) {
+                    std::string sz_line;
+                    if (!session->read_line_crlf(sz_line, 30000)) return false;
+                    const std::size_t semi = sz_line.find(';');
+                    if (semi != std::string::npos) sz_line.resize(semi);
+
+                    std::size_t parsed_sz = 0;
+                    try {
+                        parsed_sz = static_cast< std::size_t >(std::stoull(sz_line, nullptr, 16));
+                    } catch (...) {
+                        return false;
+                    }
+
+                    if (parsed_sz == 0) {
+                        std::string trailer;
+                        while (session->read_line_crlf(trailer, 5000) && !trailer.empty()) {}
+                        session->chunk_eof = true;
+                        sink.done();
+                        return true;
+                    }
+                    session->chunk_remaining = parsed_sz;
+                }
+
+                const std::size_t to_read = std::min(session->chunk_remaining, buf.size());
+                const ssize_t n = session->read_some(buf.data(), to_read, 30000);
+                if (n <= 0) return false;
+
+                session->chunk_remaining -= static_cast< std::size_t >(n);
+                if (session->chunk_remaining == 0) {
+                    char crlf[2]{};
+                    std::size_t got = 0;
+                    while (got < 2) {
+                        const ssize_t cn = session->read_some(crlf + got, 2 - got, 5000);
+                        if (cn <= 0) return false;
+                        got += static_cast< std::size_t >(cn);
+                    }
+                }
+
+                return sink.write(buf.data(), static_cast< std::size_t >(n));
+            },
+            [session](bool /*success*/) {
+                session->close_fd();
+            });
+        // ======================================================================
+        // [LANDMARK END: SECTION_ZTE_UNBUFFERED_STREAM_AND_RANGE_PROXY]
+        // ======================================================================
     };
 
     mtls_svr.Get(R"(/.*)",    forward_to_registered_app_container);

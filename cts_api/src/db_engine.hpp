@@ -296,5 +296,48 @@ std::string get_all_warrants_json();
 std::string get_warrant_auditor_options_json();
 std::string get_warrant_tenancy_options_json();
 
+// ------------------------------------------------------------------------------
+// HEADLESS ENDPOINT MACHINE-mTLS TENANCY & DEVICE RESOLVER
+// Resolves hardware device identity and owning active tenancy strictly from the
+// TLS 1.3 peer certificate SHA-256 fingerprint (no human SSO Bearer required).
+// ------------------------------------------------------------------------------
+struct MachineMtlsScope {
+    bool valid{false};
+    std::string device_id{};
+    std::string machine_name{};
+    std::string device_type{};
+    std::string vpn_ip_address{};
+    std::string tenancy_id{};
+};
+
+MachineMtlsScope resolve_machine_mtls_scope(std::string_view cert_sha256_hex);
+
+// ------------------------------------------------------------------------------
+// UNIVERSAL ZTE ENDPOINT POSTURE, HEARTBEAT & E2EE TELEMETRY LEDGER
+// Shared across all sovereign apps via Plane B REST & AF_UNIX app_registry.sock.
+// ------------------------------------------------------------------------------
+bool record_endpoint_heartbeat(
+    std::string_view device_id,
+    std::string_view machine_name,
+    std::string_view os_description,
+    std::string_view architecture,
+    std::string_view daemon_version,
+    int64_t uptime_ms);
+
+bool can_caller_access_device(
+    const CallerIdentityScope& caller,
+    std::string_view target_device_id,
+    std::string& out_device_tenancy_id,
+    std::string& out_machine_name);
+
+bool update_endpoint_e2ee_status(
+    const CallerIdentityScope& caller,
+    std::string_view target_device_id,
+    std::string_view summary);
+
+std::string get_scoped_endpoints_telemetry_json(
+    const CallerIdentityScope& caller,
+    std::string_view warrant_tenancy_override = "");
+
 } // namespace DB
 } // namespace CTS

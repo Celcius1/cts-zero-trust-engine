@@ -1,16 +1,38 @@
 -- ==============================================================================
--- CTS ZERO TRUST ENGINE (ZTE) - CLEAN MASTER POSTGRESQL SCHEMA
+-- CTS ZERO TRUST ENGINE (ZTE) - CLEAN MASTER POSTGRESQL SCHEMA (MULTI-TENANT)
 -- Copyright (C) 2026 Cel-Tech-Serv Pty Ltd (https://celtechserv.com)
 -- License: GNU Affero General Public License v3.0 or later (AGPL-3.0-or-later)
 -- ==============================================================================
 
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
 
+-- 1. Sovereign Multi-Tenancy Hierarchy (ROOT -> FIRM -> CLIENT)
+CREATE TABLE IF NOT EXISTS tenancies (
+    tenancy_id VARCHAR(64) PRIMARY KEY,
+    display_name VARCHAR(150) NOT NULL,
+    tenancy_tier VARCHAR(24) NOT NULL DEFAULT 'FIRM'
+        CHECK (tenancy_tier IN ('ROOT', 'FIRM', 'CLIENT')),
+    parent_tenancy_id VARCHAR(64) REFERENCES tenancies(tenancy_id) ON DELETE RESTRICT,
+    owner_username VARCHAR(100),
+    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    created_by VARCHAR(100) NOT NULL DEFAULT 'SYSTEM',
+    created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+);
+
+INSERT INTO tenancies (tenancy_id, display_name, tenancy_tier, parent_tenancy_id, is_active, created_by)
+VALUES ('root', 'Sovereign Root Infrastructure', 'ROOT', NULL, TRUE, 'SYSTEM')
+ON CONFLICT (tenancy_id) DO NOTHING;
+
+-- 2. Scoped Zero-Trust Operators
 CREATE TABLE IF NOT EXISTS users (
     user_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     username VARCHAR(100) NOT NULL UNIQUE,
     password_hash TEXT NOT NULL,
+    -- Roles: 'Administrator', 'TenantAdmin', 'Operator', 'Auditor', 'User'
     role VARCHAR(32) NOT NULL DEFAULT 'User',
+    tenancy_id VARCHAR(64) NOT NULL DEFAULT 'root' REFERENCES tenancies(tenancy_id) ON DELETE RESTRICT,
+    is_server_owner BOOLEAN NOT NULL DEFAULT FALSE,
     full_name VARCHAR(150),
     email_address VARCHAR(255) UNIQUE,
     is_active BOOLEAN NOT NULL DEFAULT TRUE,
@@ -37,6 +59,7 @@ CREATE TABLE IF NOT EXISTS users (
     updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
 );
 
+-- 3. Hardware-Pinned WireGuard + mTLS 1.3 Endpoints
 CREATE TABLE IF NOT EXISTS vpn_devices (
     device_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     machine_name VARCHAR(150) NOT NULL DEFAULT 'Unknown_Device',
@@ -73,12 +96,15 @@ CREATE TABLE IF NOT EXISTS mobile_enrolments (
     created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
 );
 
+-- 4. Statutory Digital Warrant Pipeline (Scoped to Subject Tenancy & Resource)
 CREATE TABLE IF NOT EXISTS warrant_authorisations (
     warrant_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     warrant_reference VARCHAR(120) NOT NULL UNIQUE,
     issuing_authority VARCHAR(200) NOT NULL,
     document_sha256 CHAR(64) NOT NULL,
     target_user_id UUID NOT NULL REFERENCES users(user_id) ON DELETE RESTRICT,
+    subject_tenancy_id VARCHAR(64) NOT NULL DEFAULT 'root' REFERENCES tenancies(tenancy_id) ON DELETE RESTRICT,
+    subject_resource_scope VARCHAR(120) NOT NULL DEFAULT '*',
     allowed_route_prefix VARCHAR(120) NOT NULL,
     authorised_by_user_id UUID NOT NULL REFERENCES users(user_id) ON DELETE RESTRICT,
     valid_from TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
@@ -88,11 +114,13 @@ CREATE TABLE IF NOT EXISTS warrant_authorisations (
     CHECK (valid_until > valid_from)
 );
 
+-- 5. Tamper-Evident SHA-256 Hash-Chained Security Audit Ledger
 CREATE TABLE IF NOT EXISTS security_audit_log (
     audit_id BIGSERIAL PRIMARY KEY,
     event_time TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
     event_category VARCHAR(64) NOT NULL,
     actor_username VARCHAR(100),
+    actor_tenancy_id VARCHAR(64),
     device_cert_sha256 VARCHAR(64),
     route_path TEXT,
     warrant_reference VARCHAR(120),
@@ -101,10 +129,13 @@ CREATE TABLE IF NOT EXISTS security_audit_log (
     entry_hash CHAR(64) NOT NULL
 );
 
+CREATE INDEX IF NOT EXISTS idx_tenancies_parent ON tenancies(parent_tenancy_id);
 CREATE INDEX IF NOT EXISTS idx_users_username ON users(username);
 CREATE INDEX IF NOT EXISTS idx_users_active ON users(is_active);
+CREATE INDEX IF NOT EXISTS idx_users_tenancy ON users(tenancy_id);
 CREATE INDEX IF NOT EXISTS idx_vpn_devices_cert ON vpn_devices(mtls_cert_sha256);
 CREATE INDEX IF NOT EXISTS idx_warrants_active ON warrant_authorisations(target_user_id, is_revoked, valid_until);
+CREATE INDEX IF NOT EXISTS idx_audit_tenancy ON security_audit_log(actor_tenancy_id, audit_id DESC);
 
 CREATE TABLE IF NOT EXISTS system_settings (
     key VARCHAR(100) PRIMARY KEY,
@@ -116,7 +147,7 @@ INSERT INTO system_settings (key, value) VALUES
     ('engine_name', 'CTS Zero Trust Engine'),
     ('engine_vendor', 'Cel-Tech-Serv Pty Ltd'),
     ('engine_license', 'AGPL-3.0-or-later'),
-    ('engine_version', '1.2.0')
+    ('engine_version', '1.3.0')
 ON CONFLICT (key) DO UPDATE SET
     value = EXCLUDED.value,
     updated_at = NOW();

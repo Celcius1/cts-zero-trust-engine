@@ -327,6 +327,12 @@ int verify_and_stabilise_database() {
             W.exec("ALTER TABLE vpn_devices DROP CONSTRAINT IF EXISTS vpn_devices_device_type_check");
             W.exec("ALTER TABLE vpn_devices ADD CONSTRAINT vpn_devices_device_type_check "
                    "CHECK (device_type IN ('desktop', 'mobile', 'mobile_web'))");
+            W.exec("ALTER TABLE vpn_devices ADD COLUMN IF NOT EXISTS os_description VARCHAR(255) NOT NULL DEFAULT 'Unknown OS'");
+            W.exec("ALTER TABLE vpn_devices ADD COLUMN IF NOT EXISTS architecture VARCHAR(32) NOT NULL DEFAULT 'X64'");
+            W.exec("ALTER TABLE vpn_devices ADD COLUMN IF NOT EXISTS daemon_version VARCHAR(32) NOT NULL DEFAULT '1.2.0'");
+            W.exec("ALTER TABLE vpn_devices ADD COLUMN IF NOT EXISTS uptime_ms BIGINT NOT NULL DEFAULT 0");
+            W.exec("ALTER TABLE vpn_devices ADD COLUMN IF NOT EXISTS last_heartbeat TIMESTAMP WITH TIME ZONE");
+            W.exec("ALTER TABLE vpn_devices ADD COLUMN IF NOT EXISTS last_e2ee_status VARCHAR(160) NOT NULL DEFAULT 'Ready'");
 
             W.exec(
                 "CREATE TABLE IF NOT EXISTS user_devices ("
@@ -715,11 +721,283 @@ MtlsPeerContext verify_mtls_peer_certificate(std::string_view cert_sha256_hex,
         }
 
         ctx.rejection_reason = "Peer mTLS certificate is unrecognised, revoked, or expired";
-        return ctx;
+    return ctx;
+} catch (const std::exception& e) {
+    CTS_LOG_ERROR("CTS-DB", std::string("verify_mtls_peer_certificate() SQL error: ") + e.what());
+    ctx.rejection_reason = "Database verification error";
+    return ctx;
+}
+}
+
+MachineMtlsScope resolve_machine_mtls_scope(std::string_view cert_sha256_hex) {
+    MachineMtlsScope out{};
+    if (!Validate::is_valid_sha256_hex(cert_sha256_hex)) {
+        return out;
+    }
+
+    try {
+        pqxx::connection conn(get_engine_config().db_conn_string);
+        pqxx::nontransaction N(conn);
+
+        pqxx::result r = N.exec_params(
+            "SELECT d.device_id::text, d.machine_name, d.device_type, d.vpn_ip_address, u.tenancy_id "
+            "FROM vpn_devices d "
+            "JOIN user_devices ud ON ud.device_id = d.device_id "
+            "JOIN users u ON u.user_id = ud.user_id "
+            "JOIN tenancies t ON t.tenancy_id = u.tenancy_id "
+            "LEFT JOIN tenancies pt ON pt.tenancy_id = t.parent_tenancy_id "
+            "WHERE LOWER(d.mtls_cert_sha256) = LOWER($1) "
+            "  AND d.is_active = TRUE "
+            "  AND d.mtls_expires_at > NOW() "
+            "  AND u.is_active = TRUE "
+            "  AND t.is_active = TRUE "
+            "  AND (pt.tenancy_id IS NULL OR pt.is_active = TRUE) "
+            "ORDER BY ud.enrolled_at ASC LIMIT 1",
+            std::string(cert_sha256_hex)
+        );
+
+        if (!r.empty()) {
+            out.valid          = true;
+            out.device_id      = r[0][0].c_str();
+            out.machine_name   = r[0][1].c_str();
+            out.device_type    = r[0][2].c_str();
+            out.vpn_ip_address = r[0][3].c_str();
+            out.tenancy_id     = r[0][4].c_str();
+        }
+        return out;
     } catch (const std::exception& e) {
-        CTS_LOG_ERROR("CTS-DB", std::string("verify_mtls_peer_certificate() SQL error: ") + e.what());
-        ctx.rejection_reason = "Database verification error";
-        return ctx;
+        CTS_LOG_ERROR("CTS-DB", std::string("resolve_machine_mtls_scope() SQL error: ") + e.what());
+        return out;
+    }
+}
+
+bool record_endpoint_heartbeat(
+    std::string_view device_id,
+    std::string_view machine_name,
+    std::string_view os_description,
+    std::string_view architecture,
+    std::string_view daemon_version,
+    int64_t uptime_ms)
+{
+    if (!Validate::is_valid_uuid(device_id)) {
+        return false;
+    }
+    try {
+        pqxx::connection conn(get_engine_config().db_conn_string);
+        pqxx::work W(conn);
+        W.exec_params(
+            "UPDATE vpn_devices SET "
+            "  machine_name = CASE WHEN $2 <> '' THEN $2 ELSE machine_name END, "
+            "  os_description = $3, "
+            "  architecture = $4, "
+            "  daemon_version = $5, "
+            "  uptime_ms = $6, "
+            "  last_heartbeat = NOW(), "
+            "  updated_at = NOW() "
+            "WHERE device_id = $1::uuid AND is_active = TRUE",
+            std::string(device_id),
+            std::string(machine_name),
+            std::string(os_description),
+            std::string(architecture),
+            std::string(daemon_version),
+            uptime_ms
+        );
+        W.commit();
+        return true;
+    } catch (const std::exception& e) {
+        CTS_LOG_ERROR("CTS-DB", std::string("record_endpoint_heartbeat() failed: ") + e.what());
+        return false;
+    }
+}
+
+bool can_caller_access_device(
+    const CallerIdentityScope& caller,
+    std::string_view target_device_id,
+    std::string& out_device_tenancy_id,
+    std::string& out_machine_name)
+{
+    out_device_tenancy_id.clear();
+    out_machine_name.clear();
+    if (!Validate::is_valid_uuid(target_device_id)) {
+        return false;
+    }
+
+    try {
+        pqxx::connection conn(get_engine_config().db_conn_string);
+        pqxx::nontransaction N(conn);
+        pqxx::result r;
+
+        if (caller.is_server_owner || (caller.role == "Administrator" && caller.tenancy_id == "root")) {
+            r = N.exec_params(
+                "SELECT d.machine_name, COALESCE(MIN(u.tenancy_id), 'root') AS dev_tenancy "
+                "FROM vpn_devices d "
+                "LEFT JOIN user_devices ud ON ud.device_id = d.device_id "
+                "LEFT JOIN users u ON u.user_id = ud.user_id "
+                "WHERE d.device_id = $1::uuid AND d.is_active = TRUE "
+                "  AND (EXISTS (SELECT 1 FROM user_devices ud2 JOIN users u2 ON u2.user_id = ud2.user_id "
+                "               WHERE ud2.device_id = d.device_id AND u2.tenancy_id = 'root') "
+                "       OR NOT EXISTS (SELECT 1 FROM user_devices ud3 WHERE ud3.device_id = d.device_id)) "
+                "GROUP BY d.device_id",
+                std::string(target_device_id)
+            );
+        } else if (caller.tenancy_tier == "FIRM") {
+            r = N.exec_params(
+                "SELECT d.machine_name, MIN(u.tenancy_id) AS dev_tenancy "
+                "FROM vpn_devices d "
+                "JOIN user_devices ud ON ud.device_id = d.device_id "
+                "JOIN users u ON u.user_id = ud.user_id "
+                "JOIN tenancies t ON t.tenancy_id = u.tenancy_id "
+                "WHERE d.device_id = $1::uuid AND d.is_active = TRUE "
+                "  AND (u.tenancy_id = $2 OR t.parent_tenancy_id = $2) "
+                "GROUP BY d.device_id",
+                std::string(target_device_id),
+                caller.tenancy_id
+            );
+        } else {
+            r = N.exec_params(
+                "SELECT d.machine_name, MIN(u.tenancy_id) AS dev_tenancy "
+                "FROM vpn_devices d "
+                "JOIN user_devices ud ON ud.device_id = d.device_id "
+                "JOIN users u ON u.user_id = ud.user_id "
+                "WHERE d.device_id = $1::uuid AND d.is_active = TRUE "
+                "  AND u.tenancy_id = $2 "
+                "GROUP BY d.device_id",
+                std::string(target_device_id),
+                caller.tenancy_id
+            );
+        }
+
+        if (r.empty()) {
+            return false;
+        }
+
+        out_machine_name      = r[0]["machine_name"].c_str();
+        out_device_tenancy_id = r[0]["dev_tenancy"].c_str();
+        return true;
+    } catch (const std::exception& e) {
+        CTS_LOG_ERROR("CTS-DB", std::string("can_caller_access_device() failed: ") + e.what());
+        return false;
+    }
+}
+
+bool update_endpoint_e2ee_status(
+    const CallerIdentityScope& caller,
+    std::string_view target_device_id,
+    std::string_view summary)
+{
+    std::string dev_tenancy;
+    std::string dev_name;
+    if (!can_caller_access_device(caller, target_device_id, dev_tenancy, dev_name)) {
+        return false;
+    }
+
+    try {
+        pqxx::connection conn(get_engine_config().db_conn_string);
+        pqxx::work W(conn);
+        W.exec_params(
+            "UPDATE vpn_devices SET last_e2ee_status = $2, updated_at = NOW() WHERE device_id = $1::uuid",
+            std::string(target_device_id),
+            std::string(summary)
+        );
+        W.commit();
+        return true;
+    } catch (const std::exception& e) {
+        CTS_LOG_ERROR("CTS-DB", std::string("update_endpoint_e2ee_status() failed: ") + e.what());
+        return false;
+    }
+}
+
+std::string get_scoped_endpoints_telemetry_json(
+    const CallerIdentityScope& caller,
+    std::string_view warrant_tenancy_override)
+{
+    try {
+        pqxx::connection conn(get_engine_config().db_conn_string);
+        pqxx::nontransaction N(conn);
+        pqxx::result res;
+
+        const std::string select_cols =
+            "SELECT d.device_id::text, d.machine_name, d.device_type, d.vpn_ip_address, "
+            "       d.mtls_cert_sha256, d.os_description, d.architecture, d.daemon_version, "
+            "       d.uptime_ms, d.is_active, "
+            "       (d.last_heartbeat IS NOT NULL AND d.last_heartbeat > NOW() - INTERVAL '95 seconds') AS recent_hb, "
+            "       COALESCE(to_char(d.last_heartbeat AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), "
+            "                to_char(d.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')) AS last_hb_utc, "
+            "       COALESCE(d.last_e2ee_status, 'Ready') AS last_e2ee_status, ";
+
+        if (!warrant_tenancy_override.empty() && Validate::is_valid_tenancy_id(warrant_tenancy_override)) {
+            res = N.exec_params(
+                select_cols +
+                "       $1::text AS owning_tenancy "
+                "FROM vpn_devices d "
+                "JOIN user_devices ud ON ud.device_id = d.device_id "
+                "JOIN users u ON u.user_id = ud.user_id "
+                "WHERE d.device_type <> 'mobile_web' AND u.tenancy_id = $1 "
+                "GROUP BY d.device_id ORDER BY d.machine_name ASC",
+                std::string(warrant_tenancy_override)
+            );
+        } else if (caller.is_server_owner || (caller.role == "Administrator" && caller.tenancy_id == "root")) {
+            res = N.exec(
+                select_cols +
+                "       'root'::text AS owning_tenancy "
+                "FROM vpn_devices d "
+                "LEFT JOIN user_devices ud ON ud.device_id = d.device_id "
+                "LEFT JOIN users u ON u.user_id = ud.user_id "
+                "WHERE d.device_type <> 'mobile_web' "
+                "  AND (EXISTS (SELECT 1 FROM user_devices ud2 JOIN users u2 ON u2.user_id = ud2.user_id "
+                "               WHERE ud2.device_id = d.device_id AND u2.tenancy_id = 'root') "
+                "       OR NOT EXISTS (SELECT 1 FROM user_devices ud3 WHERE ud3.device_id = d.device_id)) "
+                "GROUP BY d.device_id ORDER BY d.machine_name ASC"
+            );
+        } else if (caller.tenancy_tier == "FIRM") {
+            res = N.exec_params(
+                select_cols +
+                "       MIN(u.tenancy_id) AS owning_tenancy "
+                "FROM vpn_devices d "
+                "JOIN user_devices ud ON ud.device_id = d.device_id "
+                "JOIN users u ON u.user_id = ud.user_id "
+                "JOIN tenancies t ON t.tenancy_id = u.tenancy_id "
+                "WHERE d.device_type <> 'mobile_web' "
+                "  AND (u.tenancy_id = $1 OR t.parent_tenancy_id = $1) "
+                "GROUP BY d.device_id ORDER BY d.machine_name ASC",
+                caller.tenancy_id
+            );
+        } else {
+            res = N.exec_params(
+                select_cols +
+                "       $1::text AS owning_tenancy "
+                "FROM vpn_devices d "
+                "JOIN user_devices ud ON ud.device_id = d.device_id "
+                "JOIN users u ON u.user_id = ud.user_id "
+                "WHERE d.device_type <> 'mobile_web' AND u.tenancy_id = $1 "
+                "GROUP BY d.device_id ORDER BY d.machine_name ASC",
+                caller.tenancy_id
+            );
+        }
+
+        nlohmann::json arr = nlohmann::json::array();
+        for (const auto& row : res) {
+            arr.push_back({
+                {"device_id",           row["device_id"].c_str()},
+                {"tenancy_id",          row["owning_tenancy"].c_str()},
+                {"machine_name",        row["machine_name"].c_str()},
+                {"device_type",         row["device_type"].c_str()},
+                {"vpn_ip_address",      row["vpn_ip_address"].c_str()},
+                {"pinned_ca_sha256",    row["mtls_cert_sha256"].c_str()},
+                {"os_description",      row["os_description"].c_str()},
+                {"architecture",        row["architecture"].c_str()},
+                {"daemon_version",      row["daemon_version"].c_str()},
+                {"uptime_ms",           row["uptime_ms"].as<int64_t>()},
+                {"is_active",           row["is_active"].as<bool>()},
+                {"recent_heartbeat",    row["recent_hb"].as<bool>()},
+                {"last_heartbeat",      row["last_hb_utc"].c_str()},
+                {"last_e2ee_status",    row["last_e2ee_status"].c_str()}
+            });
+        }
+        return arr.dump();
+    } catch (const std::exception& e) {
+        CTS_LOG_ERROR("CTS-DB", std::string("get_scoped_endpoints_telemetry_json() failed: ") + e.what());
+        return "[]";
     }
 }
 

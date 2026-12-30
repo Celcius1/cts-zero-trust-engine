@@ -29,3 +29,15 @@ CMakeCache.txt
 *.so
 .vscode/
 .idea/
+apps/
+data/
+downloads/
+config/gateway_routes.json
+config/sdui_apps.d/
+vpn_config/peer*
+vpn_config/server/
+vpn_config/wg_confs/
+config/user_extensions.d/
+vpn_config/reload.flag
+*.enc
+*.pfx
