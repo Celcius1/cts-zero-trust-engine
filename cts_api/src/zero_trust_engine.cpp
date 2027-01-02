@@ -1004,7 +1004,9 @@ Verdict inspect_request(std::string_view principal_key,
                         std::string_view device_type,
                         std::string_view route_path,
                         bool warrant_exempt) {
-    if (route_path == "/api/v1/state") {
+    if (route_path == "/api/v1/state" ||
+        (route_path.starts_with("/api/v1/endpoints/") &&
+         (route_path.ends_with("/snapshot") || route_path.find("/pty/") != std::string_view::npos))) {
         return Verdict{true, "", ""};
     }
 

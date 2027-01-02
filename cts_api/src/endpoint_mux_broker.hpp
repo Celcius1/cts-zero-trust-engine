@@ -186,9 +186,18 @@ private:
         std::deque<std::string> initiator_inbox;
     };
 
+    struct PendingCommandReply {
+        std::mutex mtx;
+        std::condition_variable cv;
+        bool completed{false};
+        bool ok{false};
+        std::string payload;
+    };
+
     std::mutex registry_mtx_;
     std::unordered_map<std::string, std::shared_ptr<DeviceMuxQueue>> active_muxes_;
     std::unordered_map<std::string, std::shared_ptr<BrokeredSession>> sessions_;
+    std::unordered_map<std::string, std::shared_ptr<PendingCommandReply>> pending_commands_;
 
     static std::int64_t now_unix_ms() noexcept {
         return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -229,7 +238,7 @@ public:
         if (!q) return false;
         std::lock_guard<std::mutex> qlk(q->mtx);
         if (q->closed) return false;
-        return (std::chrono::steady_clock::now() - q->last_rx) < std::chrono::seconds(45);
+        return (std::chrono::steady_clock::now() - q->last_rx) < std::chrono::seconds(90);
     }
 
     bool push_app_command(
@@ -247,6 +256,68 @@ public:
             {"ts_ms", now_unix_ms()}
         };
         return enqueue_to_device(device_id, CtsTlvType::AppCommand, env.dump());
+    }
+
+    bool query_app_command_sync(
+        std::string_view device_id,
+        std::string_view source_app_id,
+        std::string_view actor_username,
+        std::string_view command_name,
+        const nlohmann::json& args_json,
+        int timeout_ms,
+        std::string& out_raw_reply,
+        std::string& out_error)
+    {
+        if (!is_device_mux_online(device_id)) {
+            out_error = "Target endpoint has no active LIVE-TLV mux connection.";
+            return false;
+        }
+
+        const std::string req_id = generate_session_uuid_v4();
+        auto waiter = std::make_shared<PendingCommandReply>();
+        {
+            std::lock_guard<std::mutex> lk(registry_mtx_);
+            pending_commands_[req_id] = waiter;
+        }
+
+        const nlohmann::json env = {
+            {"req_id", req_id},
+            {"app_id", std::string(source_app_id)},
+            {"actor", std::string(actor_username)},
+            {"command", std::string(command_name)},
+            {"args", args_json},
+            {"ts_ms", now_unix_ms()}
+        };
+
+        if (!enqueue_to_device(device_id, CtsTlvType::AppCommand, env.dump())) {
+            std::lock_guard<std::mutex> lk(registry_mtx_);
+            pending_commands_.erase(req_id);
+            out_error = "Failed dispatching CTST AppCommand query to endpoint.";
+            return false;
+        }
+
+        std::unique_lock<std::mutex> wlk(waiter->mtx);
+        const bool finished = waiter->cv.wait_for(
+            wlk, std::chrono::milliseconds(std::clamp(timeout_ms, 500, 15000)),
+            [&]() { return waiter->completed; });
+        wlk.unlock();
+
+        {
+            std::lock_guard<std::mutex> lk(registry_mtx_);
+            pending_commands_.erase(req_id);
+        }
+
+        if (!finished) {
+            out_error = "Timed out awaiting AppCommandReply from target endpoint.";
+            return false;
+        }
+        if (!waiter->ok) {
+            out_error = waiter->payload.empty() ? "Endpoint command returned failure." : waiter->payload;
+            return false;
+        }
+
+        out_raw_reply = std::move(waiter->payload);
+        return true;
     }
 
     void attach_downlink(
@@ -350,7 +421,29 @@ public:
             ++out_processed_count;
             const auto t = static_cast<CtsTlvType>(f.type);
 
-            if (t == CtsTlvType::KeepalivePong || t == CtsTlvType::AppCommandReply) {
+            if (t == CtsTlvType::KeepalivePong) {
+                continue;
+            }
+
+            if (t == CtsTlvType::AppCommandReply) {
+                if (f.payload.size() >= 37U) {
+                    const std::string req_id(f.payload.data(), 36U);
+                    std::shared_ptr<PendingCommandReply> waiter;
+                    {
+                        std::lock_guard<std::mutex> lk(registry_mtx_);
+                        auto it = pending_commands_.find(req_id);
+                        if (it != pending_commands_.end()) waiter = it->second;
+                    }
+                    if (waiter) {
+                        {
+                            std::lock_guard<std::mutex> wlk(waiter->mtx);
+                            waiter->completed = true;
+                            waiter->ok = (static_cast<unsigned char>(f.payload[36]) == 1U);
+                            waiter->payload.assign(f.payload.data() + 37U, f.payload.size() - 37U);
+                        }
+                        waiter->cv.notify_all();
+                    }
+                }
                 continue;
             }
 

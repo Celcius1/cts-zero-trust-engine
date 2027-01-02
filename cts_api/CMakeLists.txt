@@ -68,6 +68,7 @@ add_executable(cts_api ${CTS_SOURCES} ${CTS_PLUGIN_SOURCES})
 
 target_compile_definitions(cts_api PRIVATE
     CPPHTTPLIB_OPENSSL_SUPPORT
+    CPPHTTPLIB_THREAD_POOL_COUNT=64
     CTS_ENGINE_VENDOR="Cel-Tech-Serv Pty Ltd"
     CTS_ENGINE_NAME="CTS Zero Trust Engine"
     CTS_ENGINE_LICENSE="AGPL-3.0-or-later"

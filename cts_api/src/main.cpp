@@ -588,7 +588,7 @@ return {{"status", "error"}, {"error", "Unsupported Studio layout provider"}};
 // Any registered sovereign app (OSSC, OSVMS, OSIM, OSJM) queries tenancy-
 // scoped live endpoints or pushes authenticated TLV commands via ZTE.
 // ==========================================================================
-if (op == "endpoint_list_scoped" || op == "endpoint_push_tlv") {
+if (op == "endpoint_list_scoped" || op == "endpoint_push_tlv" || op == "endpoint_query_tlv") {
     const std::string caller_app = req.value("app_id", "");
     const std::string auth_hdr   = req.value("auth_header", "");
     const std::string actor      = req.value("actor", "");
@@ -669,6 +669,21 @@ if (op == "endpoint_list_scoped" || op == "endpoint_push_tlv") {
     std::string dev_name;
     if (!CTS::DB::can_caller_access_device(verified_sess.to_identity_scope(), target_dev, dev_tenancy, dev_name)) {
         return {{"status", "error"}, {"error", "Target endpoint not found within caller's tenancy scope"}};
+    }
+
+    if (op == "endpoint_query_tlv") {
+        std::string raw_reply;
+        std::string qerr;
+        if (!CTS::Endpoints::EndpointMuxBroker::instance().query_app_command_sync(
+                target_dev, caller_app, verified_sess.username, cmd_name, args_j, 7000, raw_reply, qerr)) {
+            return {{"status", "error"}, {"error", qerr}};
+        }
+        const auto parsed_reply = nlohmann::json::parse(raw_reply, nullptr, false);
+        return {
+            {"status", "ok"},
+            {"device_id", target_dev},
+            {"reply", parsed_reply.is_object() ? parsed_reply : nlohmann::json{{"raw", raw_reply}}}
+        };
     }
 
     if (!CTS::Endpoints::EndpointMuxBroker::instance().push_app_command(
@@ -3498,6 +3513,361 @@ int main() {
         }
 
         res.set_content("{\"status\":\"closed\"}", "application/json");
+    });
+
+    // Queries active graphical/TTY/RDP seats and GPU capture tier on a scoped endpoint
+    mtls_svr.Get(R"(/api/v1/endpoints/([0-9a-fA-F-]{36})/sessions)", [](const httplib::Request& req, httplib::Response& res) {
+        SessionData sess{};
+        if (!lookup_active_session(req, sess) || sess.role == "User") {
+            res.status = 403;
+            return;
+        }
+
+        const std::string target_dev = req.matches[1].str();
+        std::string dev_tenancy;
+        std::string dev_name;
+        if (!CTS::DB::can_caller_access_device(sess.to_identity_scope(), target_dev, dev_tenancy, dev_name)) {
+            res.status = 404;
+            res.set_content("{\"error\":\"Target endpoint not found in caller tenancy.\"}", "application/json");
+            return;
+        }
+
+        std::string raw_json;
+        std::string err;
+        if (!CTS::Endpoints::EndpointMuxBroker::instance().query_app_command_sync(
+                target_dev, "zte", sess.username, "query_sessions", nlohmann::json::object(), 6000, raw_json, err)) {
+            res.status = 502;
+            res.set_content(nlohmann::json({{"error", err}}).dump(), "application/json");
+            return;
+        }
+
+        res.set_content(raw_json, "application/json");
+    });
+
+    // Captures an on-demand scaled PNG display preview frame from a scoped endpoint
+    mtls_svr.Get(R"(/api/v1/endpoints/([0-9a-fA-F-]{36})/snapshot)", [](const httplib::Request& req, httplib::Response& res) {
+        SessionData sess{};
+        if (!lookup_active_session(req, sess) || sess.device_type == "mobile_web" || sess.role == "User") {
+            res.status = 403;
+            return;
+        }
+
+        const std::string target_dev = req.matches[1].str();
+        std::string dev_tenancy;
+        std::string dev_name;
+        if (!CTS::DB::can_caller_access_device(sess.to_identity_scope(), target_dev, dev_tenancy, dev_name)) {
+            res.status = 404;
+            res.set_content("{\"error\":\"Target endpoint not found in caller tenancy.\"}", "application/json");
+            return;
+        }
+
+        auto parse_bounded_param = [&](const char* key, int fallback, int min_v, int max_v) -> int {
+            if (!req.has_param(key)) return fallback;
+            try {
+                const int v = std::stoi(req.get_param_value(key));
+                return std::clamp(v, min_v, max_v);
+            } catch (...) {
+                return fallback;
+            }
+        };
+
+        const int display_idx = parse_bounded_param("display", 0, 0, 16);
+        const int max_w = parse_bounded_param("max_w", display_idx == 0 ? 1600 : 1280, 160, 1920);
+        const int max_h = parse_bounded_param("max_h", display_idx == 0 ? 900 : 720, 120, 1080);
+
+        std::string png_bytes;
+        std::string err;
+        const nlohmann::json args = {
+            {"display", display_idx},
+            {"max_width", max_w},
+            {"max_height", max_h}
+        };
+        if (!CTS::Endpoints::EndpointMuxBroker::instance().query_app_command_sync(
+                target_dev, "zte", sess.username, "capture_snapshot", args, 8000, png_bytes, err)) {
+            res.status = 502;
+            res.set_content(nlohmann::json({{"error", err}}).dump(), "application/json");
+            return;
+        }
+
+        res.set_header("Cache-Control", "no-store, no-cache, must-revalidate");
+        res.set_content(png_bytes, "image/png");
+    });
+
+    // ==========================================================================
+    // ZTE UNIVERSAL INTERACTIVE PSEUDO-TERMINAL (POSIX PTY / WINDOWS CONPTY)
+    // Enforces desktop-only surface, non-Auditor RBAC, tenancy scope & lease binding
+    // ==========================================================================
+    struct ActivePtyLease {
+        std::string owner_username;
+        std::string device_id;
+        std::string device_name;
+        std::string tenancy_id;
+        std::chrono::steady_clock::time_point last_touch;
+    };
+    auto pty_leases = std::make_shared<std::unordered_map<std::string, ActivePtyLease>>();
+    auto pty_mtx    = std::make_shared<std::mutex>();
+
+    mtls_svr.Post(R"(/api/v1/endpoints/([0-9a-fA-F-]{36})/pty/open)", [pty_leases, pty_mtx](const httplib::Request& req, httplib::Response& res) {
+        SessionData sess{};
+        if (!lookup_active_session(req, sess) || sess.device_type == "mobile_web" ||
+            sess.role == "User" || sess.role == "Auditor") {
+            res.status = 403;
+            res.set_content("{\"error\":\"Interactive endpoint shell requires Desktop Operator or Administrator clearance.\"}", "application/json");
+            return;
+        }
+
+        const std::string target_dev = req.matches[1].str();
+        std::string dev_tenancy;
+        std::string dev_name;
+        if (!CTS::DB::can_caller_access_device(sess.to_identity_scope(), target_dev, dev_tenancy, dev_name)) {
+            res.status = 404;
+            res.set_content("{\"error\":\"Target endpoint not found in caller tenancy.\"}", "application/json");
+            return;
+        }
+
+        nlohmann::json body = nlohmann::json::object();
+        if (!req.body.empty()) {
+            body = nlohmann::json::parse(req.body, nullptr, false);
+            if (!body.is_object()) body = nlohmann::json::object();
+        }
+
+        const int cols = std::clamp(body.value("cols", 120), 40, 300);
+        const int rows = std::clamp(body.value("rows", 32), 10, 120);
+
+        std::string raw_reply;
+        std::string err;
+        const nlohmann::json args = {{"cols", cols}, {"rows", rows}, {"actor", sess.username}};
+        if (!CTS::Endpoints::EndpointMuxBroker::instance().query_app_command_sync(
+                target_dev, "zte_pty", sess.username, "pty_open", args, 8000, raw_reply, err)) {
+            res.status = 502;
+            res.set_content(nlohmann::json({{"error", err}}).dump(), "application/json");
+            return;
+        }
+
+        const auto parsed = nlohmann::json::parse(raw_reply, nullptr, false);
+        const std::string pty_id = parsed.is_object() ? parsed.value("pty_id", "") : "";
+        if (pty_id.size() != 36U) {
+            res.status = 502;
+            res.set_content("{\"error\":\"Endpoint failed returning a valid PTY session UUID.\"}", "application/json");
+            return;
+        }
+
+        {
+            const auto now = std::chrono::steady_clock::now();
+            std::lock_guard<std::mutex> lk(*pty_mtx);
+            for (auto it = pty_leases->begin(); it != pty_leases->end(); ) {
+                if ((now - it->second.last_touch) > std::chrono::minutes(20)) {
+                    it = pty_leases->erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            (*pty_leases)[pty_id] = ActivePtyLease{sess.username, target_dev, dev_name, sess.tenancy_id, now};
+        }
+
+        CTS::DB::append_security_audit_log(
+            "ENDPOINT_PTY_OPENED",
+            sess.username,
+            sess.bound_cert_sha256,
+            req.path,
+            "",
+            "Opened interactive PTY session " + pty_id + " on '" + dev_name + "' (" + target_dev + ")",
+            sess.tenancy_id
+        );
+
+        res.set_content(raw_reply, "application/json");
+    });
+
+    mtls_svr.Post(R"(/api/v1/endpoints/([0-9a-fA-F-]{36})/pty/([0-9a-fA-F-]{36})/io)", [pty_leases, pty_mtx](const httplib::Request& req, httplib::Response& res) {
+        SessionData sess{};
+        if (!lookup_active_session(req, sess) || sess.device_type == "mobile_web" ||
+            sess.role == "User" || sess.role == "Auditor") {
+            res.status = 403;
+            return;
+        }
+
+        const std::string target_dev = req.matches[1].str();
+        const std::string pty_id     = req.matches[2].str();
+        {
+            std::lock_guard<std::mutex> lk(*pty_mtx);
+            auto it = pty_leases->find(pty_id);
+            if (it == pty_leases->end() || it->second.device_id != target_dev || it->second.owner_username != sess.username) {
+                res.status = 404;
+                res.set_content("{\"error\":\"PTY lease not found or not owned by caller.\"}", "application/json");
+                return;
+            }
+            it->second.last_touch = std::chrono::steady_clock::now();
+        }
+
+        if (req.body.size() > 32768U) {
+            res.status = 413;
+            res.set_content("{\"error\":\"PTY input frame exceeds 32 KiB limit.\"}", "application/json");
+            return;
+        }
+
+        nlohmann::json body = req.body.empty() ? nlohmann::json::object() : nlohmann::json::parse(req.body, nullptr, false);
+        if (!body.is_object()) body = nlohmann::json::object();
+
+        const nlohmann::json args = {
+            {"pty_id",    pty_id},
+            {"stdin_b64", body.value("stdin_b64", "")}
+        };
+
+        std::string raw_reply;
+        std::string err;
+        if (!CTS::Endpoints::EndpointMuxBroker::instance().query_app_command_sync(
+                target_dev, "zte_pty", sess.username, "pty_io", args, 6000, raw_reply, err)) {
+            res.status = 502;
+            res.set_content(nlohmann::json({{"error", err}}).dump(), "application/json");
+            return;
+        }
+
+        res.set_content(raw_reply, "application/json");
+    });
+
+    mtls_svr.Post(R"(/api/v1/endpoints/([0-9a-fA-F-]{36})/pty/([0-9a-fA-F-]{36})/resize)", [pty_leases, pty_mtx](const httplib::Request& req, httplib::Response& res) {
+        SessionData sess{};
+        if (!lookup_active_session(req, sess) || sess.device_type == "mobile_web" ||
+            sess.role == "User" || sess.role == "Auditor") {
+            res.status = 403;
+            return;
+        }
+
+        const std::string target_dev = req.matches[1].str();
+        const std::string pty_id     = req.matches[2].str();
+        {
+            std::lock_guard<std::mutex> lk(*pty_mtx);
+            auto it = pty_leases->find(pty_id);
+            if (it == pty_leases->end() || it->second.device_id != target_dev || it->second.owner_username != sess.username) {
+                res.status = 404;
+                return;
+            }
+            it->second.last_touch = std::chrono::steady_clock::now();
+        }
+
+        nlohmann::json body = req.body.empty() ? nlohmann::json::object() : nlohmann::json::parse(req.body, nullptr, false);
+        if (!body.is_object()) body = nlohmann::json::object();
+
+        const nlohmann::json args = {
+            {"pty_id", pty_id},
+            {"cols",   std::clamp(body.value("cols", 120), 40, 300)},
+            {"rows",   std::clamp(body.value("rows", 32), 10, 120)}
+        };
+
+        std::string raw_reply;
+        std::string err;
+        if (!CTS::Endpoints::EndpointMuxBroker::instance().query_app_command_sync(
+                target_dev, "zte_pty", sess.username, "pty_resize", args, 5000, raw_reply, err)) {
+            res.status = 502;
+            res.set_content(nlohmann::json({{"error", err}}).dump(), "application/json");
+            return;
+        }
+
+        res.set_content(raw_reply, "application/json");
+    });
+
+    mtls_svr.Post(R"(/api/v1/endpoints/([0-9a-fA-F-]{36})/pty/([0-9a-fA-F-]{36})/close)", [pty_leases, pty_mtx](const httplib::Request& req, httplib::Response& res) {
+        SessionData sess{};
+        if (!lookup_active_session(req, sess) || sess.device_type == "mobile_web" ||
+            sess.role == "User" || sess.role == "Auditor") {
+            res.status = 403;
+            return;
+        }
+
+        const std::string target_dev = req.matches[1].str();
+        const std::string pty_id     = req.matches[2].str();
+        std::string dev_name         = target_dev;
+        {
+            std::lock_guard<std::mutex> lk(*pty_mtx);
+            auto it = pty_leases->find(pty_id);
+            if (it == pty_leases->end() || it->second.device_id != target_dev || it->second.owner_username != sess.username) {
+                res.status = 404;
+                return;
+            }
+            dev_name = it->second.device_name;
+            pty_leases->erase(it);
+        }
+
+        std::string raw_reply;
+        std::string err;
+        (void)CTS::Endpoints::EndpointMuxBroker::instance().query_app_command_sync(
+            target_dev, "zte_pty", sess.username, "pty_close", nlohmann::json{{"pty_id", pty_id}}, 4000, raw_reply, err);
+
+        CTS::DB::append_security_audit_log(
+            "ENDPOINT_PTY_CLOSED",
+            sess.username,
+            sess.bound_cert_sha256,
+            req.path,
+            "",
+            "Closed interactive PTY session " + pty_id + " on '" + dev_name + "' (" + target_dev + ")",
+            sess.tenancy_id
+        );
+
+        res.set_content("{\"status\":\"closed\"}", "application/json");
+    });
+
+    mtls_svr.Post(R"(/api/v1/endpoints/([0-9a-fA-F-]{36})/group)", [](const httplib::Request& req, httplib::Response& res) {
+        SessionData sess{};
+        if (!lookup_active_session(req, sess) || sess.device_type == "mobile_web" ||
+            sess.role == "User" || sess.role == "Auditor") {
+            res.status = 403;
+            res.set_content("{\"error\":\"Updating endpoint groups requires Desktop Operator or Administrator clearance.\"}", "application/json");
+            return;
+        }
+
+        const std::string target_dev = req.matches[1].str();
+        std::string dev_tenancy;
+        std::string dev_name;
+        if (!CTS::DB::can_caller_access_device(sess.to_identity_scope(), target_dev, dev_tenancy, dev_name)) {
+            res.status = 404;
+            res.set_content("{\"error\":\"Target endpoint not found in caller tenancy.\"}", "application/json");
+            return;
+        }
+
+        nlohmann::json body = req.body.empty() ? nlohmann::json::object() : nlohmann::json::parse(req.body, nullptr, false);
+        const std::string raw_grp = body.is_object() ? body.value("group_name", "") : "";
+
+        std::string clean_grp;
+        clean_grp.reserve(48);
+        for (char ch : raw_grp) {
+            if (clean_grp.size() >= 48U) break;
+            const auto uc = static_cast<unsigned char>(ch);
+            if (std::isalnum(uc) || ch == ' ' || ch == '_' || ch == '-' || ch == '/' || ch == '.') {
+                clean_grp.push_back(ch);
+            }
+        }
+        while (!clean_grp.empty() && clean_grp.front() == ' ') clean_grp.erase(clean_grp.begin());
+        while (!clean_grp.empty() && clean_grp.back() == ' ') clean_grp.pop_back();
+        if (clean_grp.empty()) clean_grp = "Unassigned";
+
+        try {
+            pqxx::connection conn(CTS::get_engine_config().db_conn_string);
+            pqxx::work W(conn);
+            W.exec_params(
+                "UPDATE vpn_devices SET group_name = $1, updated_at = NOW() WHERE device_id = $2::uuid",
+                clean_grp,
+                target_dev
+            );
+            W.commit();
+        } catch (const std::exception&) {
+            res.status = 500;
+            res.set_content("{\"error\":\"Database error updating endpoint group.\"}", "application/json");
+            return;
+        }
+
+        g_global_state_version.fetch_add(1);
+        CTS::DB::append_security_audit_log(
+            "ENDPOINT_GROUP_UPDATED",
+            sess.username,
+            sess.bound_cert_sha256,
+            req.path,
+            "",
+            "Assigned endpoint '" + dev_name + "' (" + target_dev + ") to group '" + clean_grp + "'",
+            sess.tenancy_id
+        );
+
+        res.set_content(nlohmann::json({{"status", "ok"}, {"device_id", target_dev}, {"group_name", clean_grp}}).dump(),
+                        "application/json");
     });
     // ==========================================================================
     // [LANDMARK END: SECTION_ZTE_UNIVERSAL_ENDPOINT_MUX_AND_E2EE_ROUTES]

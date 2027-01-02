@@ -63,8 +63,8 @@ CREATE TABLE IF NOT EXISTS users (
 CREATE TABLE IF NOT EXISTS vpn_devices (
     device_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     machine_name VARCHAR(150) NOT NULL DEFAULT 'Unknown_Device',
-    device_type VARCHAR(20) NOT NULL DEFAULT 'desktop'
-        CHECK (device_type IN ('desktop', 'mobile', 'mobile_web')),
+    group_name VARCHAR(64) NOT NULL DEFAULT 'Unassigned',
+    device_type VARCHAR(20) NOT NULL DEFAULT 'desktop' CHECK (device_type IN ('desktop', 'mobile', 'mobile_web')),
     vpn_public_key VARCHAR(64) NOT NULL UNIQUE,
     vpn_ip_address VARCHAR(20) NOT NULL UNIQUE,
     mtls_cert_sha256 CHAR(64) NOT NULL UNIQUE,

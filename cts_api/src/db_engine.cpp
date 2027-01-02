@@ -917,7 +917,8 @@ std::string get_scoped_endpoints_telemetry_json(
         pqxx::result res;
 
         const std::string select_cols =
-            "SELECT d.device_id::text, d.machine_name, d.device_type, d.vpn_ip_address, "
+            "SELECT d.device_id::text, d.machine_name, COALESCE(d.group_name, 'Unassigned') AS group_name, "
+            "       d.device_type, d.vpn_ip_address, "
             "       d.mtls_cert_sha256, d.os_description, d.architecture, d.daemon_version, "
             "       d.uptime_ms, d.is_active, "
             "       (d.last_heartbeat IS NOT NULL AND d.last_heartbeat > NOW() - INTERVAL '95 seconds') AS recent_hb, "
@@ -981,6 +982,7 @@ std::string get_scoped_endpoints_telemetry_json(
                 {"device_id",           row["device_id"].c_str()},
                 {"tenancy_id",          row["owning_tenancy"].c_str()},
                 {"machine_name",        row["machine_name"].c_str()},
+                {"group_name",          row["group_name"].c_str()},
                 {"device_type",         row["device_type"].c_str()},
                 {"vpn_ip_address",      row["vpn_ip_address"].c_str()},
                 {"pinned_ca_sha256",    row["mtls_cert_sha256"].c_str()},
